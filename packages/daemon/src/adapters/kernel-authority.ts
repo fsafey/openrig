@@ -8,9 +8,10 @@ import { shellQuote } from "./shell-quote.js";
 import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import { HOOK_BRIDGE_TIMEOUT_SECONDS } from "../domain/hook-bridge.js";
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 
-import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK } from "../../assets/claude-permission-policies.cjs";
-export { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK };
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../../assets/claude-permission-policies.cjs";
+export { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK };
 
 type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault" | "nonInterruptive" | "launchPosture" | "permissionMode" | "claudePermissions" | "claudeAutoMode"> & {
   /** Whether OpenRig's managed compaction acts on this Claude launch; read from the policy when absent. */
@@ -19,19 +20,23 @@ type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault
   hookBridge?: boolean;
   /** #3416 (3): the throttled status line of a seat that opted in, set in this launch's --settings value. */
   statusLine?: Record<string, unknown>;
+  /** #3871: the seat's `claude_remote_control`, sent as `remoteControlAtStartup`; null/absent sends nothing. */
+  remoteControl?: boolean | null;
 };
 
 /** Slice 13: an opted-in Claude seat's hook bridge, merged into the session's one --settings value beside any hooks
  *  already there. SessionStart and Stop run the waiter as `asyncRewake` command hooks (Claude Code 2.1.322's schema:
- *  "runs in background and wakes the model on exit code 2"), with a timeout past an hour idle; UserPromptSubmit runs the
- *  quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
+ *  "runs in background and wakes the model on exit code 2"), with a timeout past an hour idle, and so does StopFailure,
+ *  which Claude Code sends instead of Stop when an API error ends the turn; UserPromptSubmit runs the quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
 export function withHookBridge(args: string[], on: boolean, script = fileURLToPath(new URL("../../assets/claude-hook-bridge.cjs", import.meta.url))): string[] {
   if (!on || !existsSync(script)) return args;
-  const command = (mode: string) => [process.execPath, script, mode].map(shellQuote).join(" ");
+  const node = durableNodeExecutable();
+  const command = (mode: string) => [node, script, mode].map(shellQuote).join(" ");
   const waiter = { type: "command", command: command("waiter"), asyncRewake: true, timeout: HOOK_BRIDGE_TIMEOUT_SECONDS };
   const bridge: Record<string, unknown[]> = {
     SessionStart: [{ hooks: [waiter] }],
     Stop: [{ hooks: [waiter] }],
+    StopFailure: [{ hooks: [waiter] }],
     UserPromptSubmit: [{ hooks: [{ type: "command", command: command("turn"), timeout: 5 }] }],
   };
   const at = args.indexOf("--settings");
@@ -71,7 +76,7 @@ function claudeCommandSettings(kind: "kernel" | "team"): string[] {
   const permissions = { allow, ...(ask.length ? { ask } : {}) };
   const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
   if (!existsSync(hook)) return ["--settings", JSON.stringify({ permissions })];
-  const command = [process.execPath, hook, kind].map(shellQuote).join(" ");
+  const command = [durableNodeExecutable(), hook, kind].map(shellQuote).join(" ");
   return ["--settings", JSON.stringify({
     permissions: { allow },
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout: 5 }] }] },
@@ -91,14 +96,22 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     if (choice.claudePermissions !== undefined) {
       const rules = validateClaudePermissionRules(choice.claudePermissions);
       args = withSettings(args, settings => {
-        const permissions = (settings.permissions ?? {}) as { allow?: string[]; deny?: string[] };
+        const permissions = (settings.permissions ?? {}) as { allow?: string[]; ask?: string[]; deny?: string[] };
+        // A seat's asks go in Claude's native permissions.ask field, beside any the defaults already list.
         return { ...settings, permissions: { ...permissions,
-          allow: [...(permissions.allow ?? []), ...rules.allow], deny: [...(permissions.deny ?? []), ...rules.deny] } };
+          allow: [...(permissions.allow ?? []), ...rules.allow], deny: [...(permissions.deny ?? []), ...rules.deny],
+          ...(rules.ask ? { ask: [...(permissions.ask ?? []), ...rules.ask] } : {}) } };
       });
     }
     if (choice.statusLine !== undefined) {
       const statusLine = choice.statusLine;
       args = withSettings(args, settings => ({ ...settings, statusLine }));
+    }
+    if (typeof choice.remoteControl === "boolean") {
+      // Claude Code (2.1.334) reads this key from policy, then --settings, then user settings. A project or local
+      // `false` still wins over the launch's `true`.
+      const remoteControlAtStartup = choice.remoteControl;
+      args = withSettings(args, settings => ({ ...settings, remoteControlAtStartup }));
     }
     const { block } = claudeAutoModeForLaunch(choice.claudeAutoMode);
     if (block !== undefined) {
@@ -108,6 +121,15 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     return args;
   }
   return choice.kernelAuthority ? [] : nonInterruptiveArgs(runtime, choice);
+}
+
+/** Adds allow rules to the launch's one --settings value, beside any already there. Native deny and ask rules still win. */
+export function withAllowRules(args: string[], rules: readonly string[] | undefined): string[] {
+  if (!rules?.length) return args;
+  return withSettings(args, settings => {
+    const permissions = (settings.permissions ?? {}) as { allow?: string[] };
+    return { ...settings, permissions: { ...permissions, allow: [...new Set([...(permissions.allow ?? []), ...rules])] } };
+  });
 }
 
 /** Rewrites the launch's one --settings value, or adds it. */

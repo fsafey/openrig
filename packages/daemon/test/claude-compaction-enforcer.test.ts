@@ -14,19 +14,18 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vites
 import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { reportRestoreDeliveryFailure } from "../src/domain/compaction-restore-notice.js";
-import type { RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
+import { reportRestoreDeliveryFailure, settleCompactionNotices } from "../src/domain/compaction-restore-notice.js";
+import type { CompactionDebtEnded, RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 
 
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 const fixtureHomes: string[] = [];
 // The home these tests pass explicitly (and assert in prompt text). A fixed path such as
 // /tmp/openrig-test-home accumulates files across runs and fails when that path is a file,
@@ -222,6 +221,35 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  // #4084: Claude Code collapses a long one-line paste to a count-less label that draft-aware delivery won't submit
+  // when it is drawn late (#3462). Each managed request is sent as lines; the /compact command stays one line.
+  it("sends the preparation, restore and audit requests as lines and keeps /compact on one line", async () => {
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+      dedupWindowMs: 60_000,
+      postCompactRestoreCooldownMs: 0,
+      openrigHome: TEST_HOME,
+    });
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const tick = (usedPercentage: number) => enforcer.maybeAutoCompact({
+      sessionName: "claude-seat@rig", runtime: "claude-code", usedPercentage, transcriptPath: "/tmp/claude.jsonl" });
+    expect(await tick(90)).toEqual({ triggered: true });
+    now += 30_000;
+    expect(await tick(95)).toEqual({ triggered: true });
+    for (let i = 0; i < 3; i++) expect(await tick(20)).toEqual({ triggered: true });
+    const sent = send.mock.calls.map(call => String(call[1]));
+    const preparation = sent.find(text => text.includes("OpenRig automatic compaction preparation"))!;
+    const restore = sent.find(text => text.includes("restoring this Claude session after compaction"))!;
+    const audit = sent.find(text => text.includes("Now audit your compaction restore"))!;
+    const compact = sent.find(text => text.startsWith("/compact"))!;
+    for (const request of [preparation, restore, audit]) {
+      expect(request.split("\n").length).toBeGreaterThan(1);
+      expect(request).not.toMatch(/\n\s*\n/);
+    }
+    expect(compact).not.toContain("\n");
+  });
+
   it("HG-4: repeated high usage stays suppressed until usage drops below threshold and re-arms after post-compact compliance prompt", async () => {
     const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
     const { transport, send } = makeSessionTransport();
@@ -305,7 +333,7 @@ describe("ClaudeCompactionEnforcer", () => {
   });
 
   it.each([false, true])("resolves the same restore notice only after all owed stages, even without a usage sample (cancel=%s)", async (cancel) => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     try {
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
       const { transport } = makeSessionTransport();
@@ -354,6 +382,185 @@ describe("ClaudeCompactionEnforcer", () => {
       await expect(enforcer.drainPendingPostCompactStage(input)).resolves.toMatchObject({ reason: "no_pending_stage" });
       expect(completion).toHaveBeenCalledTimes(1);
     } finally { warning.mockRestore(); }
+  });
+
+  // #3688: a debt that ends without a delivery settles the notices it opened.
+  describe("a compaction debt that ends without a delivery", () => {
+    const seat = "claude-seat@rig";
+    const settled = () => new Promise(resolve => setImmediate(resolve));
+    async function withQueue(opts: Record<string, unknown> = {}) {
+      const db = createAllMigrationsTestDb();
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      const ended = vi.fn(async (end: CompactionDebtEnded) => settleCompactionNotices(queue, end));
+      const { transport } = makeSessionTransport();
+      // The live occupant; a test swaps it to model a committed handover.
+      let live: string | null = "gen-1";
+      const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+        postCompactRestoreCooldownMs: 0, dedupWindowMs: 0, onCompactionDebtEnded: ended,
+        resolveOccupantGeneration: () => live, ...opts } as never);
+      const notice = async (kind: "restore" | "uptake", attemptId: string) => {
+        const qitemId = `qitem-compaction-${kind}-${attemptId}`;
+        await queue.create({ qitemId, sourceSession: seat, destinationSession: "owner@rig", body: "owed", nudge: false,
+          tags: ["compaction", "restore-delivery", `attempt:${attemptId}`] });
+        return qitemId;
+      };
+      const compactSent = async () => {
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const attemptId = enforcer.getPreparationState(seat)!.attemptId;
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 91 });
+        return attemptId;
+      };
+      const reasons = () => (ended.mock.calls as unknown as [CompactionDebtEnded][]).map(([end]) => end.reason);
+      return { db, queue, ended, enforcer, notice, compactSent, reasons, swap: (g: string | null) => { live = g; } };
+    }
+
+    it("rig compact --cancel closes the notice of the attempt it ended, and the cancel's result is unchanged", async () => {
+      const f = await withQueue();
+      try {
+        const attemptId = await f.compactSent();
+        const id = await f.notice("restore", attemptId);
+        const earlier = await f.notice("uptake", "earlier-attempt");
+        const state = f.enforcer.cancelPreparation(seat);
+        expect(state).toMatchObject({ attemptId, status: "stopped", reason: "compaction_cancelled" });
+        expect(f.enforcer.getOwedRestore(seat)).toBeNull();
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "compaction_cancelled", attemptId });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+        expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain("the compaction was cancelled");
+        // An attempt the cancel didn't end keeps its notice.
+        expect(f.queue.getById(earlier)?.state).toBe("pending");
+      } finally { f.db.close(); }
+    });
+
+    it("a cancel that ends nothing settles nothing: a posted uptake notice, whose check already ended, stays", async () => {
+      let now = Date.now();
+      let posted: string | undefined;
+      const f = await withQueue({ now: () => now, onRestoreUptakeUnknown: async (u: { attemptId: string }) => { posted = await f.notice("uptake", u.attemptId); } });
+      try {
+        await f.compactSent();
+        for (let i = 0; i < 3; i++) await f.enforcer.drainPendingPostCompactStage({ sessionName: seat, runtime: "claude-code" });
+        now += 31 * 60_000;
+        await f.enforcer.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" });
+        await settled();
+        expect(posted).toBeDefined();
+        const before = f.reasons().length;
+        f.enforcer.cancelPreparation(seat);
+        await settled();
+        expect(f.reasons()).toHaveLength(before);
+        expect(f.queue.getById(posted!)?.state).toBe("pending");
+      } finally { f.db.close(); }
+    });
+
+    it("a new attempt supersedes the earlier attempt's posted uptake notice", async () => {
+      const f = await withQueue();
+      try {
+        const first = await f.compactSent();
+        for (let i = 0; i < 3; i++) await f.enforcer.drainPendingPostCompactStage({ sessionName: seat, runtime: "claude-code" });
+        const id = await f.notice("uptake", first);
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const second = f.enforcer.getPreparationState(seat)!.attemptId;
+        expect(second).not.toBe(first);
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "attempt_superseded", attemptId: second });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "superseded" });
+        expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain(`attempt ${second} replaced attempt ${first}`);
+      } finally { f.db.close(); }
+    });
+
+    it.each([["gen-0", "gen-0"], [undefined, "gen-1"]])("a replaced occupant names the retiring generation (passed %s, reported %s)", async (passed, reported) => {
+      const f = await withQueue();
+      try {
+        const attemptId = await f.compactSent();
+        const id = await f.notice("restore", attemptId);
+        // The handover committed: the live occupant is the successor, not the attempt's recorded gen-1.
+        f.swap("gen-2");
+        f.enforcer.invalidateOccupant(seat, passed);
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "occupant_replaced", occupantGeneration: reported });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+        // The enforcer saw an invalidation, not a replacement: a handover or runtime switch can still roll back.
+        const note = f.queue.listTransitions(id).at(-1)?.transitionNote;
+        expect(note).toContain(`OpenRig invalidated the seat's occupant state (retiring generation ${reported})`);
+        expect(note).toContain("before a handover or runtime-switch rollback");
+        expect(note).toContain("If the seat resumed the same conversation, check whether it still needs the restore");
+      } finally { f.db.close(); }
+    });
+
+    it("rig seat launch --fresh invalidates before the new occupant is minted, and the notice still closes", async () => {
+      const f = await withQueue();
+      try {
+        const attemptId = await f.compactSent();
+        const id = await f.notice("restore", attemptId);
+        // The live tenure still reads the retiring generation: the successor's is written after the invalidation.
+        f.enforcer.invalidateOccupant(seat, "gen-1");
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "occupant_replaced", occupantGeneration: "gen-1" });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+      } finally { f.db.close(); }
+    });
+
+    it("a preparing attempt whose occupant a later poll finds replaced settles that occupant's notices", async () => {
+      const f = await withQueue();
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        const id = await f.notice("restore", "earlier-attempt");
+        f.swap("gen-2");
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ status: "stopped", reason: "stale_generation" });
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "occupant_replaced", occupantGeneration: "gen-1",
+          observedGeneration: { live: "gen-2", when: "poll" } });
+        // The closing reason says what the poll saw: the generation change.
+        expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain("OpenRig found on a poll that the seat's occupant generation changed from gen-1 to gen-2");
+      } finally { f.db.close(); }
+    });
+
+    it("a preparing attempt whose occupant can't be read closes nothing, and its occupant's preparation notice says once that the state is unknown", async () => {
+      const f = await withQueue();
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const attempt = f.enforcer.getPreparationState(seat)!;
+        // The occupant's preparation notice from its earlier ended attempts: the reporter's id and tags.
+        const notice = await f.queue.create({ nudge: false, sourceSession: seat, destinationSession: "owner@rig", body: "ended attempts",
+          qitemId: `qitem-compaction-preparation-${createHash("sha256").update(`${seat}\0gen-1`).digest("hex").slice(0, 24)}`,
+          tags: ["compaction", "preparation-delivery", "occupant:gen-1"] });
+        const restore = await f.notice("restore", attempt.attemptId);
+        // A poll while the generation reads: nothing is said.
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.queue.listTransitions(notice!.qitemId).filter(t => t.actorSession === "system:compaction")).toHaveLength(0);
+        f.swap(null);
+        for (let i = 0; i < 2; i++) { f.enforcer.reconcilePreparations(); await settled(); }
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ status: "stopped", reason: "stale_generation" });
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "owed_unknown", occupantGeneration: "gen-1" });
+        expect(f.reasons()).not.toContain("occupant_replaced");
+        expect(f.queue.getById(notice!.qitemId)?.state).toBe("pending");
+        const notes = f.queue.listTransitions(notice!.qitemId).map(t => t.transitionNote ?? "").filter(n => n.includes("can't tell whether this is still owed"));
+        expect(notes).toEqual([expect.stringContaining("the seat's live occupant generation couldn't be read")]);
+        expect(f.queue.getById(restore)?.state).toBe("pending");
+      } finally { f.db.close(); }
+    });
+
+    it("contains a throwing settle without changing the cancel or the occupant swap", async () => {
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      // The production settle is synchronous: it throws rather than rejecting.
+      const ended = vi.fn((_end: CompactionDebtEnded) => { throw new Error("storage unavailable"); });
+      try {
+        const { transport } = makeSessionTransport();
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+          postCompactRestoreCooldownMs: 0, onCompactionDebtEnded: ended } as never);
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 91 });
+        expect(() => enforcer.cancelPreparation(seat)).not.toThrow();
+        expect(() => enforcer.invalidateOccupant(seat, "retired-generation")).not.toThrow();
+        await settled();
+        expect(enforcer.getOwedRestore(seat)).toBeNull();
+        // The attempt's start, the cancel and the swap each tried to settle; each failure stayed a warning.
+        expect((ended.mock.calls as unknown as [CompactionDebtEnded][]).map(([end]) => end.reason)).toEqual(["attempt_superseded", "compaction_cancelled", "occupant_replaced"]);
+        expect(warning).toHaveBeenCalledWith("[compaction] debt-ended notice failed", expect.objectContaining({ sessionName: seat, reason: "compaction_cancelled", errorClass: "Error" }));
+      } finally { warning.mockRestore(); }
+    });
   });
 
   describe("a delivered restore whose uptake can't be seen", () => {
@@ -696,7 +903,12 @@ describe("ClaudeCompactionEnforcer", () => {
 
   it.each([true, false])("high-usage manual drain keeps the operator exemption actor-gated: %s", async operatorInitiated => {
     const { transport, send } = makeSessionTransport();
-    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_DISABLED), transport);
+    // Only a modeled wait spends the 50 ms budget, not runner scheduling or fixture file writes.
+    let now = 1_700_000_000_000;
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_DISABLED), transport, {
+      now: () => now,
+      sleep: async ms => { now += ms; },
+    });
     expect(await enforcer.triggerManualCompact({ sessionName: "manual@rig", runtime: "claude-code", usedPercentage: 95 },
       { operatorInitiated })).toEqual({ triggered: true, stage: "compact-sent" });
     const before = send.mock.calls.length;
@@ -1808,5 +2020,264 @@ describe("ClaudeCompactionEnforcer", () => {
       expect(restoreIdx).toBeGreaterThanOrEqual(0);
       expect(auditIdx).toBeGreaterThan(restoreIdx); // one durable restore enqueue/delivery precedes audit advancement
     });
+
+    // #4249: the daemon's own restore request takes the same claim the bridge hook takes, before it names the packet.
+    describe("restore request packet claims (#4249)", () => {
+      let claimHome: string;
+      let packetDir: string;
+      beforeEach(() => {
+        claimHome = mkdtempSync(join(tmpdir(), "enforcer-claims-"));
+        packetDir = join(claimHome, "run", "compaction-restore", "claude-seat-0001");
+        mkdirSync(packetDir, { recursive: true });
+        for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md"]) writeFileSync(join(packetDir, f), "x\n");   // what the writer publishes before its summary
+        writeFileSync(join(packetDir, "restore-instructions.md"), "restore me\n");
+        writeFileSync(join(packetDir, "restore-summary.json"), `${JSON.stringify({ sessionId: "sid-1", records: 1 })}\n`);
+        mkdirSync(join(claimHome, "compaction", "packet-jobs"), { recursive: true });
+        mkdirSync(join(claimHome, "compaction", "restore-pending"), { recursive: true });
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.result.json`),
+          `${JSON.stringify({ jobId: "job-1", ok: true, outputDir: packetDir, published: true, endedAt: "2026-12-02T10:00:00Z" })}\n`);
+        writeFileSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`), `${JSON.stringify({ jobId: "job-1", outputDir: packetDir })}\n`);
+      });
+      afterEach(() => { rmSync(claimHome, { recursive: true, force: true }); });
+
+      const claimFiles = () => readdirSync(join(claimHome, "compaction", "packet-jobs")).filter((n) => n.includes(".claim."));
+      async function driveToRestore(busy: () => boolean, transcriptPath: string | undefined = "/tmp/claude.jsonl",
+        extra?: { messageFilePath: string; restoreUserHome: SessionTransport["restoreUserHome"] }) {
+        const send = vi.fn(async (_s: string, _t: string, opts?: { waitForIdleMs?: number }) =>
+          (opts?.waitForIdleMs !== undefined && busy() ? { ok: false, reason: "wait_for_idle_timeout" } : { ok: true }));
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore({ ...POLICY_ENABLED_AT_80, messageFilePath: extra?.messageFilePath ?? "" }),
+          { send, restoreUserHome: extra?.restoreUserHome } as unknown as SessionTransport,
+          { openrigHome: claimHome, now: () => 1_700_000_000_000 });
+        await enforcer.triggerManualCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
+        const tick = () => enforcer.maybeAutoCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
+        await tick(); // turn boundary
+        return { send, tick, enforcer };
+      }
+      const restoreTexts = (send: { mock: { calls: unknown[][] } }) =>
+        send.mock.calls.map((c) => String(c[1])).filter((t) => t.includes("Please respond to this normal user message now"));
+
+      it("resolves the selected user's instruction home and holds the packet in the same restore request", async () => {
+        const userHome = join(claimHome, "selected-user");
+        mkdirSync(userHome);
+        const instruction = join(userHome, "restore-extra.md");
+        writeFileSync(instruction, "# Current instructions\n");
+        const restoreUserHome = vi.fn(async () => userHome);
+        const { send, tick } = await driveToRestore(() => false, undefined,
+          { messageFilePath: "~/restore-extra.md", restoreUserHome });
+        await tick();
+        expect(restoreUserHome).toHaveBeenCalledWith(SEAT);
+        const text = restoreTexts(send).at(-1);
+        expect(text).toContain(`Additional post-compaction instruction file: ${instruction}`);
+        expect(text).toContain(`The packet held for you is ${packetDir} (job job-1, session ${SEAT})`);
+        expect(claimFiles()).toHaveLength(1);
+      });
+
+      it("stops a cancelled restore before claiming a packet when the selected user-home read completes", async () => {
+        let finishHome: (home: string) => void = () => { throw new Error("Home read was not started"); };
+        const homeRead = new Promise<string>(resolve => { finishHome = resolve; });
+        const restoreUserHome = vi.fn(() => homeRead);
+        const { send, tick, enforcer } = await driveToRestore(() => false, undefined,
+          { messageFilePath: "~/restore-extra.md", restoreUserHome });
+        const pending = tick();
+        await vi.waitFor(() => expect(restoreUserHome).toHaveBeenCalledWith(SEAT));
+        enforcer.cancelPreparation(SEAT);
+        finishHome(join(claimHome, "selected-user"));
+        expect(await pending).toEqual({ triggered: false, reason: "preparation_stopped" });
+        expect(claimFiles()).toHaveLength(0);
+        expect(restoreTexts(send)).toHaveLength(0);
+      });
+
+      it("claims the packet the marker names before the request goes out; a retried stage reuses that claim and the request carries its release line", async () => {
+        let busy = false;
+        const { send, tick } = await driveToRestore(() => busy);
+        busy = true;
+        await tick(); // busy: the restore send is attempted and does not deliver
+        expect(claimFiles()).toHaveLength(1);
+        busy = false;
+        await tick(); // the same stage delivers
+        expect(claimFiles()).toHaveLength(1);
+        const claim = JSON.parse(readFileSync(join(claimHome, "compaction", "packet-jobs", claimFiles()[0]!), "utf8"));
+        expect(claim).toMatchObject({ disposition: "open", reader: "enforcer", jobId: "job-1", outputDir: packetDir });
+        const delivered = restoreTexts(send).at(-1)!;
+        // The request names the packet it holds by path, job and session, not "whatever the marker names now".
+        expect(delivered).toContain(`The packet held for you is ${packetDir} (job job-1, session ${SEAT}). Use that packet even if the marker now names another.`);
+        expect(delivered).toContain(`rig compaction-packets release --session '${SEAT}' --job 'job-1' --claim '${claim.claimId}'`);
+      });
+
+      it("with no marker the request names the session's newest packet itself, held, instead of sending the agent looking through the folder", async () => {
+        rmSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`));
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        // The transcript rebuild stays first: a missing marker usually means this compaction's packet is still building or failed,
+        // so the newest packet on file is from the window before.
+        const rebuild = text.indexOf("rebuild a packet from this Claude JSONL transcript: /tmp/claude.jsonl");
+        const earlier = text.indexOf(`The newest earlier packet of this session is held for you as a lookup only. It may predate what you lost`);
+        expect(rebuild).toBeGreaterThan(-1);
+        expect(earlier).toBeGreaterThan(rebuild);
+        expect(text).toContain(`${packetDir} (job job-1, session ${SEAT})`);
+        expect(text).not.toContain("inspect the newest matching packet");
+        expect(claimFiles()).toHaveLength(1);
+      });
+
+      // The request builder on its own: the transcript path is an input here, so "no transcript path" is exact.
+      const builderBase = { sessionName: SEAT, openrigHome: "/home/x/.openrig" };
+      const heldClaim = (source: "marker" | "latest") => ({ source, outputDir: "/p/packet-1", session: SEAT, jobId: "job-1", release: "release-command --claim 'c1'" }) as const;
+
+      it("with no marker and no transcript path the held newest packet is the only source and the request says it may predate what was lost", () => {
+        const text = buildPostCompactRestorePrompt({ ...builderBase, packetClaim: heldClaim("latest") });
+        expect(text).toContain(`use this packet, held for you; it may predate what you lost: /p/packet-1 (job job-1, session ${SEAT})`);
+        expect(text).not.toContain("rebuild a packet from this Claude JSONL transcript");
+      });
+
+      it("with a marker, the request names the held packet by path, job and session, so a marker rewritten later cannot make the hold and the instruction differ", () => {
+        const text = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(text).toContain(`The packet held for you is /p/packet-1 (job job-1, session ${SEAT}). Use that packet even if the marker now names another.`);
+        expect(text).toContain("release-command --claim 'c1'");
+      });
+
+      it("a refused claim with no transcript path sends the agent to its restore map only: no later line says to inspect, use or look up a packet", () => {
+        for (const sessionId of [null, "sid-1"]) {
+          const text = buildPostCompactRestorePrompt({ ...builderBase, sessionId, packetClaim: { refused: "unavailable" } });
+          expect(text).toContain("The restore packet is not available (unavailable); do not read the packet folder the marker names or look for another packet.");
+          expect(text).toContain("No transcript path is known for this session: restore from your restore map");
+          expect(text).not.toContain("inspect the newest matching packet");
+          expect(text).not.toContain("use the restore packet as a lookup");
+          expect(text).not.toContain("held for you");
+        }
+      });
+
+      it("once the request holds a packet or was refused, the instruction and the acknowledgement follow that source, not the marker's own packet", () => {
+        const heldText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(heldText).toContain("follow the marker's postCompactInstruction when present,");
+        expect(heldText).not.toContain("restoreInstruction");
+        expect(heldText).toContain("then reply with: restored from packet at /p/packet-1; resumed at step <X> (or, only if that packet could not be read: restored from the Claude JSONL transcript at /t/s.jsonl; resumed at step <X>).");
+        // One source: the held packet first, whether or not the marker is still there; the transcript only if it cannot be read.
+        expect(heldText).toContain("Read the held packet first, marker or no marker. Only if that packet cannot be read, rebuild a packet from this Claude JSONL transcript: /t/s.jsonl.");
+        expect(heldText).not.toContain("If the marker is missing and you have no restore map");
+        const heldNoTranscript = buildPostCompactRestorePrompt({ ...builderBase, packetClaim: heldClaim("marker") });
+        expect(heldNoTranscript).toContain("Read the held packet first, marker or no marker.");
+        expect(heldNoTranscript).toContain("then reply with: restored from packet at /p/packet-1; resumed at step <X>.");
+        const latestText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("latest") });
+        expect(latestText).not.toContain("restoreInstruction");
+        expect(latestText).toContain("then reply with: restored from <the path of the transcript rebuild or held packet you used>; resumed at step <X>.");
+        const refusedText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: { refused: "unavailable" } });
+        expect(refusedText).not.toContain("restoreInstruction");
+        expect(refusedText).toContain("then reply with: restored from the Claude JSONL transcript at /t/s.jsonl; resumed at step <X>.");
+        const refusedNoTranscript = buildPostCompactRestorePrompt({ ...builderBase, packetClaim: { refused: "unknown" } });
+        expect(refusedNoTranscript).toContain("then reply with: partial recovery: restored from your restore map and the instruction files only, the packet is missing; resumed at step <X>.");
+        expect(refusedNoTranscript).toContain("restore from your restore map and the instruction files you were given");
+        expect(refusedNoTranscript).not.toContain("restored from packet at");
+      });
+
+      it("under --skip-map with no map completed, nothing tells the reader to read a map or to acknowledge a map restore", () => {
+        const refusedNoTranscript = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, packetClaim: { refused: "unavailable" } });
+        expect(refusedNoTranscript).toContain("No transcript path is known for this session: restore from the instruction files you were given, and report the missing packet as a named gap.");
+        expect(refusedNoTranscript).toContain("then reply with: partial recovery: restored from the instruction files only, the packet is missing; resumed at step <X>.");
+        expect(refusedNoTranscript).not.toMatch(/restore map(?! was required)/);
+        expect(refusedNoTranscript).toContain("follow the marker's postCompactInstruction when present, then reply with: partial recovery");
+        const refusedWithTranscript = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, transcriptPath: "/t/s.jsonl", packetClaim: { refused: "unknown" } });
+        expect(refusedWithTranscript).toContain("then reply with: restored from the Claude JSONL transcript at /t/s.jsonl; resumed at step <X>.");
+        expect(refusedWithTranscript).not.toMatch(/restore map(?! was required)/);
+        const held = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(held).toContain("follow the marker's postCompactInstruction when present, use the restore packet as a lookup, then reply with: restored from packet at /p/packet-1;");
+        expect(held).not.toContain("newest restore map");
+        const unclaimed = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, transcriptPath: "/t/s.jsonl" });
+        expect(unclaimed).not.toContain("newest restore map");
+      });
+
+      it("with a map (an attempt's or the newest) the request keeps reading it, and a refusal acknowledges the map-and-instructions recovery", () => {
+        const attempt = buildPostCompactRestorePrompt({ ...builderBase, attemptMapPath: "/m/attempt.md", packetClaim: { refused: "unavailable" } });
+        expect(attempt).toContain("follow the marker's postCompactInstruction when present, read this preparation attempt's restore map, then reply with: partial recovery: restored from your restore map and the instruction files only");
+        const normal = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(normal).toContain("read your newest restore map and use the restore packet as a lookup");
+      });
+
+      it("with no claim at all the request keeps the marker's instruction and the packet acknowledgement it always had", () => {
+        const text = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl" });
+        expect(text).toContain("follow the marker's restoreInstruction and postCompactInstruction when present,");
+        expect(text).toContain("then reply with: restored from packet at <path>; resumed at step <X>.");
+      });
+
+      it("a refused claim with a transcript path names the transcript rebuild once, and still no packet to look for", async () => {
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.unavailable.json`), "{}\n");
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).toContain("Rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: /tmp/claude.jsonl.");
+        expect(text).not.toContain("inspect the newest matching packet");
+        expect(text).not.toContain("use the restore packet as a lookup");
+      });
+
+      it("a packet cleanup already took is not named: the request sends the agent to the transcript, and no claim is made", async () => {
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.unavailable.json`), "{}\n");
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).toContain("The restore packet is not available (unavailable)");
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a job folder that cannot be read is not 'no claim needed': the request sends the agent to the transcript, names no packet, and a later cleanup cannot remove a packet it handed out", async () => {
+        if (typeof process.getuid === "function" && process.getuid() === 0) return; // a file mode does not stop root
+        const jobs = join(claimHome, "compaction", "packet-jobs");
+        chmodSync(jobs, 0o000);
+        let text: string;
+        try {
+          const { send, tick } = await driveToRestore(() => false);
+          await tick();
+          text = restoreTexts(send).at(-1)!;
+        } finally { chmodSync(jobs, 0o755); }
+        expect(text).toContain("The restore packet is not available (unknown)");
+        expect(text).not.toContain(packetDir);
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a marker file that cannot be read is unknown, never 'no marker, take the latest'", async () => {
+        if (typeof process.getuid === "function" && process.getuid() === 0) return;
+        const markerFile = join(claimHome, "compaction", "restore-pending", `${SEAT}.json`);
+        chmodSync(markerFile, 0o000);
+        let text: string;
+        try {
+          const { send, tick } = await driveToRestore(() => false);
+          await tick();
+          text = restoreTexts(send).at(-1)!;
+        } finally { chmodSync(markerFile, 0o644); }
+        expect(text).toContain("The restore packet is not available (unknown)");
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a marker that is not a build the hook made, or a session with no packets, gets the request it always got", async () => {
+        writeFileSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`), `${JSON.stringify({ outputDir: "/tmp/manual" })}\n`);
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).not.toContain("held for you");
+        expect(text).not.toContain("not available");
+        expect(claimFiles()).toHaveLength(0);
+      });
+    });
   });
+});
+
+it.each([undefined, "/fixture/source.jsonl"])("skip-map still directs a held-marker restore to the held packet only (%s)", transcriptPath => {
+  const text = buildPostCompactRestorePrompt({
+    sessionName: "fixture@lab",
+    openrigHome: "/fixture/openrig",
+    noMapRequired: true,
+    transcriptPath,
+    packetClaim: {
+      source: "marker", outputDir: "/fixture/packet", jobId: "job-1", session: "fixture@lab", release: "fixture-release",
+    },
+  });
+  const fallback = text.split("\n").filter(line => /transcript|marker or/.test(line));
+  expect(fallback).toEqual([
+    ...(transcriptPath
+      ? [expect.stringContaining("Only if that packet cannot be read, rebuild a packet from this Claude JSONL transcript")]
+      : [expect.stringContaining("Read the held packet first, marker or no marker.")]),
+    ...(transcriptPath ? [expect.stringContaining("only if that packet could not be read: restored from the Claude JSONL transcript")] : []),
+  ]);
 });

@@ -2,16 +2,21 @@
 
 ## Current runtime
 
-Since 2026-11-24 the instance runs a build of this fork's `main` on OpenRig
-**0.7.22**: the upstream release plus the fork's fixes, which upstream has not
-released yet. `rig-foundation --version` prints `0.7.22 (<commit>)`, naming the
+The foundation targets the **0.7.32** fork build. Upstream now handles verified
+Codex descendants, process start checks, move preconditions, Codex resume and
+fork directories, Pi and OMP executable selection, Pi resume, and Codex hook
+choices. This fork also honors audited directory moves when restoring older
+snapshots and recognizes exact unlabeled Codex JSON relays from this installation.
+
+Check `rig-foundation daemon status` for the service state. After installation,
+`rig-foundation --version` prints `0.7.32 (<commit>)`, naming the
 fork commit it was built from. Build and install it from a clean worktree at that
 commit, never from a working checkout:
 
 ```sh
 export PATH=/opt/homebrew/opt/node@22/bin:$PATH
 npm ci && npm run pack:release -- "$out"
-npm install --global --prefix "$HOME/.local/share/openrig/0.7.22-fork-<commit>" "$out"/<cli tarball>
+npm install --global --prefix "$HOME/.local/share/openrig/0.7.32-fork-<commit>" "$out"/<cli tarball>
 ```
 
 `$HOME/.local/bin/rig-foundation` keeps the wrapper shown below with that prefix;
@@ -20,7 +25,7 @@ port, homes and environment are unchanged. To switch builds: run
 with its `-wal` and `-shm` files and the current wrapper to a dated folder under
 `$HOME/.local/state`, point the wrapper at the new prefix, then start it with
 `rig-foundation daemon start --no-kernel`. To roll back, stop the daemon and put
-the saved wrapper back. Earlier prefixes (0.7.21 builds, 0.6.10) remain, but a
+the saved wrapper back. Earlier prefixes (including 0.7.22) remain, but a
 database a newer release migrated is not established on an older one, so a
 rollback across releases also restores that release's database backup. Every
 upstream release needs a fork sync before the next build. Check

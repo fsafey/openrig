@@ -152,7 +152,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
 
   /** Resolve canonical identity and isolated state for a staged or committed occupant. */
   private runnerLocation(binding: NodeBinding): { sessionName: string; stateRoot: string } {
-    const staged = this.runtime === "pi" && binding.runtimeSwitchFrom;
+    const staged = (this.runtime === "pi" || this.runtime === "omp") && binding.runtimeSwitchFrom;
     const sessionName = staged ? staged.session : binding.tmuxSession!;
     return { sessionName, stateRoot: staged && binding.launchGeneration
       ? piAccountSwitchStateRoot(this.stateRoot, binding.launchGeneration) : this.stateRootForSession(sessionName) };
@@ -166,10 +166,11 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
 
   /** The pi-runner sidecar reader shape resume-token-capture consumes
    *  (deriveResumeToken's piRunnerStateStore dep). */
-  readSessionFile(sessionName: string): { ok: true; sessionFile: string } | { ok: false; reason: string } {
-    const state = this.readRunnerState(sessionName);
+  readSessionFile(sessionName: string, stagedGeneration?: string): { ok: true; sessionFile: string } | { ok: false; reason: string } {
+    const root = stagedGeneration ? piAccountSwitchStateRoot(this.stateRoot, stagedGeneration) : this.stateRootForSession(sessionName);
+    const state = this.readRunnerState(sessionName, root);
     if (state === null) {
-      const { runnerStatePath } = piSeatPaths(this.stateRootForSession(sessionName), sessionName);
+      const { runnerStatePath } = piSeatPaths(root, sessionName);
       return this.fs.exists(runnerStatePath)
         ? { ok: false, reason: "parse_error" }
         : { ok: false, reason: "missing_sidecar" };
@@ -294,14 +295,20 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     return { delivered, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
+  /** A launch wrapper this adapter can't apply, which refuses a launch before anything starts: only built-in Pi with the
+   *  seat launch environment applies one. */
+  protected unsupportedLaunchWrapper(binding: NodeBinding): string | undefined {
+    return binding.launchWrapper?.length && (this.runtime !== "pi" || !this.seatLaunchEnvironment)
+      ? "launch_wrapper support unavailable; no agent started." : undefined;
+  }
+
   async launchHarness(
     binding: NodeBinding,
     opts: { name: string; resumeToken?: string; forkSource?: ForkSource; beforeNativeDispatch?: () => boolean },
   ): Promise<HarnessLaunchResult> {
     const wrapped = binding.launchWrapper?.length ? binding.launchWrapper : undefined;
-    if (wrapped && (this.runtime !== "pi" || !this.seatLaunchEnvironment)) {
-      return { ok: false, error: "launch_wrapper support unavailable; no agent started." };
-    }
+    const unsupported = this.unsupportedLaunchWrapper(binding);
+    if (unsupported) return { ok: false, error: unsupported };
     if (!binding.tmuxSession) {
       return { ok: false, error: `No tmux session bound — cannot launch the ${this.runtime === "pi" ? "Pi" : "OMP"} harness` };
     }
@@ -392,8 +399,8 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         stateRoot: location.stateRoot,
         cwd: binding.cwd,
         model: binding.model,
-        // The seat's resolved effort, sent as Pi's --thinking; OMP unchanged.
-        thinking: this.runtime === "omp" ? undefined : binding.effort,
+        // Both Pi and OMP accept the seat's resolved effort through --thinking.
+        thinking: binding.effort,
         // OPR.0.4.8.2: Pi RESOURCE TRUST (not a permission policy). YOLO forces `approve` on every
         // seat; otherwise the configured posture. Same decision used on the restore path (pi-resume).
         trust,
@@ -649,11 +656,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
           this.preserveMode(nodePath.join(entry.absolutePath, file), dest);
         }
       } else {
-        this.fs.writeFile(
-          nodePath.join(targetDir, nodePath.basename(entry.absolutePath)),
-          this.fs.readFile(entry.absolutePath),
-        );
-        this.preserveMode(entry.absolutePath, nodePath.join(targetDir, nodePath.basename(entry.absolutePath)));
+        const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
+        this.fs.writeFile(destFile, this.fs.readFile(entry.absolutePath));
+        this.preserveMode(entry.absolutePath, destFile);
       }
       return true;
     }

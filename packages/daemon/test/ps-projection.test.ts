@@ -1,3 +1,5 @@
+import { rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 // #3636 — hoisted importOriginal passthrough: every export stays the real
@@ -12,7 +14,7 @@ vi.mock("../src/domain/node-inventory.js", async (importOriginal) => {
   };
 });
 import type Database from "better-sqlite3";
-import { monotonicFactory } from "ulid";
+import { decodeTime, monotonicFactory } from "ulid";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { PsProjectionService, deriveRigLifecycleState, seatNeedsAttention, arbitratedNeedsInputSignal } from "../src/domain/ps-projection.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -150,6 +152,64 @@ describe("PsProjectionService", () => {
     expect(inventory.find((node) => node.logicalId === "relaunched")).toMatchObject({ sessionStatus: "running", startupStatus: "attention_required", latestErrorStage: null });
   });
 
+  // A startup whose first turn the runtime refused (a sign-in screen, say) is owed: Core holds its context for `rig seat continue`.
+  // A reader that offers the choice reads whether this session's startup can be continued, and why not, and tells an earlier
+  // session's error from this one's by when the current session began.
+  it("says whether the current session's owed startup can be continued, why not, and when the session began", () => {
+    const rigId = seedRig("continue");
+    const [owed, kept, ready, relaunched, stopped, unbound] = ["owed", "kept", "ready", "relaunched", "stopped", "unbound"].map((id) => seedNode(rigId, id));
+    const bus = new EventBus(db);
+    const attention = (id: string) => db.prepare("UPDATE sessions SET startup_status = 'attention_required' WHERE id = ?").run(id);
+    // The seat's managed terminal, which the continue route needs first (a binding with a tmux session).
+    const bind = (nodeId: string) => db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES (?, ?, ?, '%1')")
+      .run(`bind-${nodeId}`, nodeId, `tmux-${nodeId}`);
+    for (const nodeId of [owed!, kept!, relaunched!, unbound!]) bind(nodeId);
+    const owedSession = seedSession(owed!, "running", "2026-12-09 14:40:01"); attention(owedSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: owed!, error: "refused", sessionId: owedSession, stage: "post_delivery_readiness", freshContextPending: true });
+    const keptSession = seedSession(kept!, "running"); attention(keptSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: kept!, error: "refused", sessionId: keptSession, stage: "post_delivery_readiness",
+      notContinuable: "a one-shot startup action already ran and must not run twice" });
+    db.prepare("UPDATE sessions SET startup_status = 'ready' WHERE id = ?").run(seedSession(ready!, "running"));
+    // An earlier session's owed startup doesn't make the relaunch's own session continuable.
+    const earlier = seedSession(relaunched!, "running", "2026-12-09 14:30:00"); attention(earlier);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: relaunched!, error: "refused", sessionId: earlier, stage: "post_delivery_readiness", freshContextPending: true });
+    db.prepare("UPDATE sessions SET status = 'exited' WHERE id = ?").run(earlier);
+    attention(seedSession(relaunched!, "running", "2026-12-09 14:44:00"));
+    // Refused at sign-in, then stopped (rig seat stop exits the session and removes its binding), or cleaned (the binding removed):
+    // the startup record stays as it was, and the continue route refuses both, so neither reads as continuable.
+    const stoppedSession = seedSession(stopped!, "exited"); attention(stoppedSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: stopped!, error: "refused", sessionId: stoppedSession, stage: "post_delivery_readiness", freshContextPending: true });
+    const unboundSession = seedSession(unbound!, "running"); attention(unboundSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: unbound!, error: "refused", sessionId: unboundSession, stage: "post_delivery_readiness", freshContextPending: true });
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(unbound!);
+    // The session row still says running, but the identity check found its tmux session gone: the inventory reads it
+    // detached, so its owed startup isn't offered as continuable either.
+    const missing = seedNode(rigId, "missing");
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES (?, ?, 'tmux', ?, '%1')")
+      .run(`bind-${missing}`, missing, `tmux-${missing}`);
+    const missingSession = seedSession(missing, "running"); attention(missingSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: missing, error: "refused", sessionId: missingSession, stage: "post_delivery_readiness", freshContextPending: true });
+    // The verdict counts only when it's strictly after the session's creation: its id's millisecond and its stored second.
+    const created = (db.prepare("SELECT created_at FROM sessions WHERE id = ?").get(missingSession) as { created_at: string }).created_at;
+    const observedAt = new Date(Math.max(decodeTime(missingSession), Date.parse(`${created.replace(" ", "T")}Z`)) + 1).toISOString();
+    new SeatIdentityStore(db).upsert({ nodeId: missing, verdict: "pane_missing", evidenceSource: "tmux_session", reason: "session_missing",
+      evidence: { registeredPane: "%1", observedPid: null, observedCommand: null, matchedLayer: null },
+      sessionName: `tmux-${missing}`, observedAt });
+
+    const inventory = getNodeInventory(db, rigId);
+    const node = (id: string) => inventory.find((entry) => entry.logicalId === id)!;
+    expect(node("owed")).toMatchObject({ startupContinuable: true, sessionStartedAt: "2026-12-09T14:40:01.000Z" });
+    expect(node("owed")).not.toHaveProperty("startupContinuableReason");
+    expect(node("kept")).toMatchObject({ startupContinuable: false, startupContinuableReason: "a one-shot startup action already ran and must not run twice" });
+    expect(node("ready")).toMatchObject({ startupContinuable: null });
+    expect(node("relaunched")).toMatchObject({ startupContinuable: false, startupContinuableReason: "this session has no startup failure of its own on record",
+      sessionStartedAt: "2026-12-09T14:44:00.000Z" });
+    const ended = "the seat's session has ended, so its startup can't be continued; launch the seat to start it again";
+    expect(node("stopped")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
+    expect(node("unbound")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
+    expect(node("missing")).toMatchObject({ sessionStatus: "detached", startupStatus: "attention_required", startupContinuable: false, startupContinuableReason: ended });
+  });
+
   // T1: All nodes running -> status: running
   it("all nodes running -> status: running", () => {
     const rigId = seedRig("full-run");
@@ -279,6 +339,23 @@ describe("PsProjectionService", () => {
 
   // L2 rig-level lifecycleState
   describe("lifecycleState (L2)", () => {
+    it.each([true, false])("does not fold a retained standby pane as degraded (running peer: %s)", livePeer => {
+      const rigId = seedRig("standby");
+      const nodeId = seedNode(rigId, "qa");
+      const sessionId = seedSession(nodeId, "running");
+      const sessionName = `tmux-${nodeId}`;
+      const registry = new SessionRegistry(db);
+      registry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: sessionName, tmuxPane: "%1" });
+      registry.markIntentionallyStopped(sessionId);
+      new EventBus(db).emit({ type: "session.stopped", rigId, nodeId, sessionId, sessionName,
+        operator: "daemon:seat-reaper", reason: "idle_reap", standbyPane: "$1|42|100|%1" });
+      if (livePeer) seedSession(seedNode(rigId, "dev"), "running");
+
+      expect(getNodeInventory(db, rigId).find(entry => entry.nodeId === nodeId)).toMatchObject({ standbyStopped: true });
+      expect(ps.getEntries()[0]).toMatchObject({ lifecycleState: livePeer ? "running" : "stopped",
+        status: livePeer ? "partial" : "stopped", runningCount: Number(livePeer) });
+    });
+
     function seedSnapshotForRig(rigId: string, sessions: Array<{ nodeId: string; resumeToken: string | null }>): void {
       const data = {
         rig: { id: rigId, name: "rig-name", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
@@ -499,6 +576,19 @@ describe("PsProjectionService", () => {
       expect(entries[0]!.runningCount).toBe(1);
     });
 
+    it.each(["pending", "in-progress", "blocked"])("keeps roster-ready %s information out of rig ps work totals", state => {
+      const rigId = seedRig("information-only");
+      const nodeId = seedNode(rigId, "dev");
+      seedSession(nodeId, "running");
+      const destination = `tmux-${nodeId}`;
+      db.prepare(`INSERT INTO queue_items (qitem_id, source_session, destination_session, body, state, ts_created, ts_updated)
+        VALUES (?, ?, ?, 'Information only', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
+        .run(rosterReadyNoticeId(rigId, destination), OPENRIG_SENDER, destination, state);
+      expect(ps.getEntries()[0]).toMatchObject({ hasWorkCount: 0, runningCount: 1 });
+      seedPendingQitem(destination);
+      expect(ps.getEntries()[0]).toMatchObject({ hasWorkCount: 1, runningCount: 1 });
+    });
+
     it("HG-3 direction B — seat SILENT with queued work: terminalActive=false, hasAssignedWork=true ⇒ activeCount=0, hasWorkCount=1", () => {
       const rigId = seedRig("idle-with-work");
       const n1 = seedNode(rigId, "dev");
@@ -638,6 +728,34 @@ describe("PsProjectionService", () => {
     });
     it("#81: no arbitrated answer falls back to the hook signal (honest degrade)", () => {
       expect(seatNeedsAttention(baseEntry(), idleActivity("needs_input"), null)).toBe(true);
+    });
+
+    // #3571: a current Claude auth or billing StopFailure counts, as attention and never as a question.
+    const stopFailure = (error: string, reason: string, over: Partial<AgentActivity> = {}): AgentActivity => ({
+      ...idleActivity("unknown"), reason, rawEvent: "StopFailure", rawSubtype: error, evidence: error, runtime: "claude-code", ...over,
+    } as AgentActivity);
+    const claudeSeat = baseEntry({ runtime: "claude-code" } as Partial<NodeInventoryEntry>);
+    it("#3571: counts a current Claude auth or billing failure, which an arbitrated clear doesn't cancel", () => {
+      expect(seatNeedsAttention(claudeSeat, stopFailure("authentication_failed", "provider_auth_error"), null)).toBe(true);
+      expect(seatNeedsAttention(claudeSeat, stopFailure("billing_error", "provider_billing_error"), false)).toBe(true);
+    });
+    it.each([
+      { name: "a generic provider error", activity: stopFailure("server_error", "provider_error") },
+      { name: "an unlisted value", activity: stopFailure("auth_expired", "provider_error") },
+      { name: "a stale report", activity: stopFailure("authentication_failed", "stale_runtime_hook", { stale: true }) },
+      { name: "a generation-mismatched report", activity: stopFailure("billing_error", "generation_mismatch", { stale: true }) },
+      { name: "another runtime's report", activity: stopFailure("authentication_failed", "provider_auth_error", { runtime: "codex" }) },
+      { name: "a typed reason on another event", activity: stopFailure("authentication_failed", "provider_auth_error", { rawEvent: "Notification" }) },
+      { name: "a reason the value doesn't map to", activity: stopFailure("server_error", "provider_auth_error") },
+      { name: "the other typed reason", activity: stopFailure("authentication_failed", "provider_billing_error") },
+      { name: "a report marked stale", activity: stopFailure("authentication_failed", "provider_auth_error", { stale: true }) },
+      { name: "a fallback reading", activity: stopFailure("authentication_failed", "provider_auth_error", { fallback: true }) },
+    ])("#3571: doesn't count $name", ({ activity }) => {
+      expect(seatNeedsAttention(claudeSeat, activity, null)).toBe(false);
+    });
+    it("#3571: doesn't count a Claude failure on a seat of another runtime", () => {
+      const codexSeat = baseEntry({ runtime: "codex" } as Partial<NodeInventoryEntry>);
+      expect(seatNeedsAttention(codexSeat, stopFailure("authentication_failed", "provider_auth_error"), null)).toBe(false);
     });
 
     it("#180 review: arbitratedNeedsInputSignal is tri-state over observed needs-input evidence", () => {

@@ -57,7 +57,9 @@ credits). `OPENRIG_REAL_CLAUDE_INTEGRATION=1` enables only a placeholder: it req
 `OPENRIG_REAL_CLAUDE_BIN=<path to claude>` runs `claude-auto-mode-native.test.ts`. It passes a
 seat's composed `--settings` to the real `claude auto-mode config` with a fixture
 `CLAUDE_CONFIG_DIR`. It needs no login and uses no credits. Managed settings on the machine can
-add entries.
+add entries. It also runs `seat-launch-dir-native.test.ts`, which launches seats from the checkout on a private tmux
+server and has the real `claude mcp list` start a stdio MCP server that records `OPENRIG_SEAT_LAUNCH_DIR`, for the
+classic and the managed launch. It needs no login and uses no credits either.
 Without tmux, some tmux tests skip and others (such as `transcript-seat-env-native.test.ts`)
 fail. The CLI's release-tag tests skip without local tags unless `CI=true`, so a green local
 run without tags has skipped them. CI installs tmux and fetches full history.
@@ -115,15 +117,22 @@ are not yet runnable checks.
 
 `.github/workflows/tests.yml` runs on pull requests to `main` and on manual dispatch, all on
 Node 22. Each suite is its own job, so one failure doesn't hide the others. No provider
-credentials are supplied.
+credentials are supplied. The macOS `package-tests (daemon)` and `package-tests (cli)` run from
+`.github/workflows/macos-package-tests.yml` instead, for a review that approves the pull request's
+current head. A push after the approval leaves the new head waiting for those two required checks until
+it's approved again; `scripts/ci-macos-ready-plan.mjs` makes that decision. A first-time contributor's review
+run is held by GitHub and can't be approved through its API, so the same workflow also runs on the pull
+request's own events. That run tests the head only when a maintainer's approval was given on that head, which the
+approval's own review run records, so a maintainer approves the head first, then the held run. A manual dispatch runs the
+same suites under names that aren't required checks.
 
 | Job | Runner | What it does |
 |---|---|---|
 | `build-and-package` | ubuntu | `npm ci` and `npm run build`. Then `npm pack --dry-run` for cli, daemon and tui, with each file list uploaded as the `pack-lists` artifact. The job only records the lists; reviewers read them. |
 | `typecheck` | ubuntu | `npm run lint` |
 | `repo-checks` | ubuntu | `npm run test:repo` |
-| `package-tests` | matrix (fail-fast off): `daemon`, `cli` on macOS; `tui`, `ui` on ubuntu | Installs tmux, runs `npm ci` and `npm run build`, then `npm run test -w packages/<pkg>` under `env -i` with a scratch `HOME`/`TMPDIR`/`TMUX_TMPDIR`. On macOS, a `sandbox-exec` profile blocks outbound network except localhost and the job's own socket directory, and `scripts/ci-macos-process-probe.mjs` runs first. On ubuntu, the suite runs as the unprivileged runner user in a network namespace with loopback only, as in `linux-seat-environment`. A network namespace does not confine pathname Unix sockets, so this is not the macOS sandbox. Each leg reports as `package-tests (<pkg>)`. |
-| `daemon-ubuntu` | ubuntu | The full daemon suite again, beside the unchanged macOS `package-tests (daemon)`, under the same Linux confinement as the ubuntu `package-tests` legs. It adds evidence and replaces no macOS coverage. The job installs only apt's tmux: when that tmux predates control mode (3.7c), or zsh or ksh is absent, those tests skip, and when `/bin/sh` does not expand `~` in `PATH` (dash does not), that test skips too. `scripts/ci-vitest-summary.mjs` writes the counts to the job summary, then failed files and each failed, skipped or todo test with its file and line, up to 300 rows per section; the uploaded `daemon-ubuntu-results` artifact holds that summary and the complete vitest JSON report. Runs on pull requests and manual dispatch. |
+| `package-tests` | matrix (fail-fast off): `daemon`, `cli` on macOS (`macos-package-tests.yml`, after an approval of the head); `tui`, `ui` on ubuntu | Installs tmux, runs `npm ci` and `npm run build`, then `npm run test -w packages/<pkg>` under `env -i` with a scratch `HOME`/`TMPDIR`/`TMUX_TMPDIR`. On macOS, a `sandbox-exec` profile blocks outbound network except localhost and the job's own socket directory, and `scripts/ci-macos-process-probe.mjs` runs first; the macOS daemon leg also passes `VITEST_MAX_WORKERS=3`. On ubuntu, the suite runs as the unprivileged runner user in a network namespace with loopback only, as in `linux-seat-environment`. A network namespace does not confine pathname Unix sockets, so this is not the macOS sandbox. Each leg reports as `package-tests (<pkg>)`. |
+| `daemon-ubuntu` | ubuntu (6 parallel shards merged in `daemon-ubuntu`) | The full daemon suite again, beside the unchanged macOS `package-tests (daemon)`, under the same Linux confinement as the ubuntu `package-tests` legs. It adds evidence and replaces no macOS coverage. Six `daemon-ubuntu-shard` jobs run `--shard=i/6` with `--reporter=blob` and `--reporter=json` (installing only apt's tmux: when that tmux predates control mode (3.7c), or zsh or ksh is absent, those tests skip, and when `/bin/sh` does not expand `~` in `PATH` (dash does not), that test skips too). The `daemon-ubuntu` aggregator merges all blobs with `vitest run --mergeReports`, enforces fail-closed pass integrity, exact partition completeness (every expected file executed once, zero missing or duplicate) and recorded test-interval non-overlap (`[startTime, endTime]`, excluding collection/hooks) for `ps-summary-stall-red.test.ts` and `runner-conformance-beat.test.ts` via `scripts/ci-shard-completeness.mjs`, and runs `scripts/ci-vitest-summary.mjs` to write the counts and non-passing rows to the job summary (up to 300 rows per section). The uploaded `daemon-ubuntu-results` artifact holds that summary, the completeness/interval report and the complete merged vitest JSON report. Runs on pull requests and manual dispatch. |
 | `linux-seat-environment` | ubuntu | Builds all packages, then runs `seat-env-parent-session.integration.test.ts` with real CLI, daemon, tmux and stub seats. A network namespace has loopback only; tests run as the unprivileged runner user under `env -i` with scratch `HOME`/`TMPDIR`/`TMUX_TMPDIR`. Runs on pull requests and manual dispatch, like `package-tests`. |
 | `installed-scenario` | ubuntu | `bash scripts/run-pr-scenarios.sh` (fifteen container runs, described below). Uploads `dist/pr-scenarios/` as `installed-scenario-evidence`, including on failure. |
 
@@ -371,10 +380,13 @@ historical markers, not executable fault injections.
 ### Ordinary CLI journeys with stub seats
 
 `packages/daemon/test/stub-cli-journeys.integration.test.ts` reuses the scenario
-helpers with one private daemon and two stub rigs. It checks three contracts
-through the real CLI: verified send appears in the addressed pane but not its
+helpers with one private daemon and two stub rigs. Among others, it checks these
+contracts through the real CLI: verified send appears in the addressed pane but not its
 sibling; current-rig and explicit rig listings contain exactly the expected seats;
-and a filtered stream item survives daemon restart and an idempotent emit retry.
+a filtered stream item survives daemon restart and an idempotent emit retry; and a
+watchdog periodic reminder is typed into the addressed pane and recorded in its
+history, and after `rig watchdog stop` it is never evaluated again while a second job
+at the same seat keeps being delivered (a never-due job is the negative control).
 
 After building, run the focused file with:
 
@@ -515,6 +527,16 @@ seat's launch script (delivered through `env.stub_scripts`) fires the real preco
 restore seams in order, and impl's own pane carries the injected directive. It runs with
 the local runner, not in CI (container mode refuses `env.stub_scripts` loud and named), and
 its seeded wrong-seat-restore negative case is not armed yet.
+`watchdog` has partial coverage as a case in `stub-cli-journeys.integration.test.ts`, not
+as a YAML scenario: the step verbs can't register a job after `up` or stop it once a
+delivery is seen, and `expect` has no absence form. A periodic reminder is typed into the
+addressed stub pane (not the other rig's) and recorded as sent; after `rig watchdog stop`
+the job has no evaluation dated after the stop, while a second job at the same seat is
+delivered three more times past the point the stopped job would have been due again; a
+job that never comes due fails the same delivery check. It runs in the daemon package
+tests. A stub seat doesn't answer, so the case can't show an answer to the reminder. Nor
+does it prove that a stop survives a daemon restart, or anything about the other watchdog
+policies.
 
 Before you start, two honest constraints:
 
@@ -568,7 +590,7 @@ Before you start, two honest constraints:
 | coordination | `queue` | (partial) handoff → successor owned by `--to` and source asserted closed (`handed-off`), block → parked blocked, resolve → unpark to in-progress (owner nudge suppressed), unclaim → pending with destination kept — each with exact items and destinations asserted via `expect queue` (`rig queue list --json --full --all`) in `queue-transitions-reach-exact-states.yaml`; baton restart coverage stays in `queue-baton-survives-restart.yaml`. |
 | coordination | `project` | Acquire a lease, classify one item twice, read one projection. The wrong holder cannot act. |
 | coordination | `view` | Register a view over known items. list/show return the exact filtered result after a mutation. |
-| coordination | `watchdog` | Register one short wake, see one response, stop it, prove no further deliveries. |
+| coordination | `watchdog` | (partial) Register, deliver, stop and stay quiet is covered by `stub-cli-journeys.integration.test.ts` (see "Status today"). A stub can't show an answer to the reminder. Next: a seat that answers it, which needs the input-consuming stub, and a stop that survives a daemon restart. |
 | coordination | `workflow` | validate/compile/instantiate a tiny flow. It transitions and resumes after a restart with no duplicate queue work. |
 | coordination | `chatroom` | send/history/topic/clear in a scratch room. A bounded watcher sees exactly the ordered messages. |
 | coordination | `heartbeat` | Known execution-proof and missing-closure fixtures report the right status. Empty output isn't completion. |

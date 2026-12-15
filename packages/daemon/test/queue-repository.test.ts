@@ -1402,6 +1402,23 @@ describe("QueueRepository", () => {
   });
 
   describe("R1 handoff-and-complete", () => {
+    it.each(["local", "cross-host"] as const)("preserves a %s handoff resolution from a failed row through a later fallback", async (mode) => {
+      const item = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "x", nudge: false });
+      const qitemId = item.qitemId;
+      repo.update({ qitemId, actorSession: "bob@rig", state: "failed" });
+      repo.routeToFallback(qitemId, "carol@rig", "retry");
+      const resolution = "Accepted\nfallback: retry";
+      const handoff = { qitemId, fromSession: "carol@rig", toSession: "dave@rig", resolution };
+      if (mode === "local") {
+        await repo.handoffAndComplete({ ...handoff, nudge: false });
+      } else {
+        repo.closeCrossHostHandoffSource({ ...handoff, terminalState: "done", closureTarget: "successor@other" });
+      }
+      repo.update({ qitemId, actorSession: "carol@rig", state: "pending", reopen: true, transitionNote: "retry after handoff" });
+      const rerouted = repo.routeToFallback(qitemId, "bob@rig", "replacement");
+      expect(rerouted.resolution).toBe(`${resolution}\nfallback: replacement`);
+    });
+
     it("closes source as state=done with closure_reason=handed_off_to (terminal) and creates new qitem", async () => {
       const original = await repo.create({
         sourceSession: "alice@rig",
@@ -1914,7 +1931,7 @@ describe("QueueRepository — resuming a parked row re-stamps the claimant gener
   it("a runtime switch after the resume moves the row's claim to the successor generation", async () => {
     const qitemId = await parkedAndInherited();
     await writeContract.act({ verb: "resolve", qitemId, actorSession: "carol@rig", decision: "x done" });
-    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch")).toBe(1);
+    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch", "bob@rig")).toBe(1);
     expect(stamp(qitemId)).toBe("gen-3");
   });
 
@@ -2185,7 +2202,7 @@ describe("QueueRepository.listOpenObligations: the parked query's lean read", ()
     const ids = repo.list({ destinationSession: "b@r" }).map((r) => r.qitemId);
     repo.claim({ qitemId: ids[0]!, destinationSession: "b@r" });
     const want = repo.list({ destinationSession: "b@r", state: ["pending", "in-progress", "blocked"], limit: 500 })
-      .map((r) => ({ qitemId: r.qitemId, state: r.state, summary: r.summary ?? null }));
+      .map((r) => ({ qitemId: r.qitemId, state: r.state, summary: r.summary ?? null, blockedOn: r.blockedOn ?? null, updatedAt: r.tsUpdated }));
     const prepare = vi.spyOn(db, "prepare");
     const got = repo.listOpenObligations("b@r", 500);
     expect(got).toEqual(want);
@@ -2230,7 +2247,7 @@ describe("QueueRepository.listOpenObligations: same rows, order and limit as lis
       for (const seat of [...seats, "nobody@r"]) {
         for (const limit of [1, 3, 500]) {
           const want = repo.list({ destinationSession: seat, state: ["pending", "in-progress", "blocked"], limit })
-            .map((r) => ({ qitemId: r.qitemId, state: r.state, summary: r.summary ?? null }));
+            .map((r) => ({ qitemId: r.qitemId, state: r.state, summary: r.summary ?? null, blockedOn: r.blockedOn ?? null, updatedAt: r.tsUpdated }));
           expect(repo.listOpenObligations(seat, limit), `seed ${seed} ${seat} limit ${limit}`).toEqual(want);
         }
       }

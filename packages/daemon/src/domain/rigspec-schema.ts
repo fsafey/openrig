@@ -68,13 +68,13 @@ const VALID_WORKSPACE_KINDS = new Set<string>(WORKSPACE_KINDS as readonly string
 
 const RIG_KEYS = new Set([
   "version", "name", "summary", "culture_file", "permission_policy", "managed_blocks", "docs",
-  "startup", "services", "workspace", "pods", "edges", "non_interruptive", "env",
+  "startup", "services", "workspace", "pods", "edges", "non_interruptive", "seat_slice", "env", "default_onboarding_pack",
 ]);
-const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges"]);
+const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
-  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "pool", "cwd", "restore_policy",
-  "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env",
+  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
+  "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start",
   "agent_file", "append_system_prompt_file", "plugin_dirs", "plugin_channels",
 ]);
 const EDGE_KEYS = new Set(["kind", "from", "to"]);
@@ -83,7 +83,7 @@ const EDGE_KEYS = new Set(["kind", "from", "to"]);
  * unknown structural key before that literal can make accepted input vanish.
  * This stays deliberately small: one check over the four topology object
  * levels, not a second schema framework. */
-function validateManagedBlocks(raw: unknown): string[] {
+export function validateManagedBlocks(raw: unknown): string[] {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return ['managed_blocks: must be a mapping such as { claude-code: CLAUDE.local.md }'];
   }
@@ -203,6 +203,15 @@ export class RigSpecSchema {
       errors.push("non_interruptive: must be a boolean");
     }
 
+    // #80: opt-in grouping of the rig's seat scopes beneath its own slice; `rig` is the one value.
+    if (obj["seat_slice"] !== undefined && obj["seat_slice"] !== "rig") {
+      errors.push('seat_slice: must be "rig" (omit it to keep seats ungrouped)');
+    }
+
+    if (obj["default_onboarding_pack"] !== undefined && typeof obj["default_onboarding_pack"] !== "boolean") {
+      errors.push("default_onboarding_pack: must be a boolean");
+    }
+
     // Launch environment for every seat in the rig; a member's own env overrides it.
     if (obj["env"] !== undefined) errors.push(...validateSeatEnv(obj["env"], "env"));
 
@@ -276,6 +285,7 @@ export class RigSpecSchema {
     const docs = Array.isArray(raw["docs"])
       ? (raw["docs"] as Record<string, unknown>[]).map((d) => ({ path: d["path"] as string }))
       : undefined;
+    const defaultOnboardingPack = raw["default_onboarding_pack"];
 
     return {
       version: raw["version"] as string,
@@ -284,8 +294,10 @@ export class RigSpecSchema {
       cultureFile: raw["culture_file"] as string | undefined,
       permissionPolicy: raw["permission_policy"] as string | undefined,
       nonInterruptive: raw["non_interruptive"] as boolean | undefined,
+      ...(raw["seat_slice"] === "rig" ? { seatSlice: "rig" as const } : {}),
       env: normalizeSeatEnv(raw["env"]),
       managedBlocks: raw["managed_blocks"] as RigSpec["managedBlocks"],
+      ...(typeof defaultOnboardingPack === "boolean" ? { defaultOnboardingPack } : {}),
       docs,
       startup: raw["startup"] ? normalizeStartupBlock(raw["startup"]) : undefined,
       services: raw["services"] ? normalizeServicesBlock(raw["services"], raw["name"] as string) : undefined,
@@ -486,6 +498,11 @@ function validatePod(pod: Record<string, unknown>, index: number, podIds: Set<st
     errors.push(...validateStartupBlock(pod["startup"], `${prefix}.startup`));
   }
 
+  // #2829 slice 1 — opt-in queue-driven cold start for every seat in the pod
+  if (pod["cold_start"] !== undefined && typeof pod["cold_start"] !== "boolean") {
+    errors.push(`${prefix}.cold_start: must be a boolean`);
+  }
+
   // members
   if (!pod["members"] || !Array.isArray(pod["members"])) {
     errors.push(`${prefix}.members: required array`);
@@ -588,7 +605,7 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
   }
   if (member["launch_wrapper"] !== undefined) {
     if (!isLaunchWrapperRuntime(member["runtime"])) {
-      errors.push(`${prefix}.launch_wrapper: only valid when runtime is "pi", "codex", "claude-code" or a supported community harness`);
+      errors.push(`${prefix}.launch_wrapper: only valid when runtime is "pi", "omp-tui", "codex", "claude-code" or a supported community harness`);
     }
     try { validateLaunchWrapper(member["launch_wrapper"], `${prefix}.launch_wrapper`); }
     catch (error) { errors.push((error as Error).message); }
@@ -602,6 +619,10 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.statusline_throttle: only valid when runtime is "claude-code"`);
     try { validateSpecStatuslineThrottle(member["statusline_throttle"], `${prefix}.statusline_throttle`); }
     catch (error) { errors.push((error as Error).message); }
+  }
+  if (member["claude_remote_control"] !== undefined) {
+    if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_remote_control: only valid when runtime is "claude-code"`);
+    if (typeof member["claude_remote_control"] !== "boolean") errors.push(`${prefix}.claude_remote_control: must be true or false`);
   }
   if (member["codex_config_profile"] !== undefined) {
     if (typeof member["codex_config_profile"] !== "string" || !member["codex_config_profile"].trim()) {
@@ -686,6 +707,17 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
     if (!VALID_RESTORE_POLICIES.has(member["restore_policy"] as string)) {
       errors.push(`${prefix}.restore_policy: must be one of ${[...VALID_RESTORE_POLICIES].join(", ")} (got "${member["restore_policy"]}")`);
     }
+  }
+
+  // #2829 slice 1 — opt-in queue-driven cold start for this seat
+  if (member["cold_start"] !== undefined && typeof member["cold_start"] !== "boolean") {
+    errors.push(`${prefix}.cold_start: must be a boolean`);
+  }
+
+  // #2940: keep_alive is a plain opt-in. Valid on every runtime, terminal included: the one-seat launch that recovers a
+  // seat relaunches a terminal too, and a fresh shell is its whole restore (it has no conversation to lose).
+  if (member["keep_alive"] !== undefined && typeof member["keep_alive"] !== "boolean") {
+    errors.push(`${prefix}.keep_alive: must be true or false (got ${JSON.stringify(member["keep_alive"])})`);
   }
 
   // agent_ref: must be local: or path: with correct shape (skip for terminal sentinel)
@@ -1387,10 +1419,12 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     ...(m["launch_wrapper"] === undefined ? {} : { launchWrapper: validateLaunchWrapper(m["launch_wrapper"]) }),
     ...(m["process_limits"] === undefined ? {} : { processLimits: validateProcessLimits(m["process_limits"]) }),
     ...(m["statusline_throttle"] === undefined ? {} : { statuslineThrottle: validateSpecStatuslineThrottle(m["statusline_throttle"]) }),
+    ...(typeof m["claude_remote_control"] === "boolean" ? { claudeRemoteControl: m["claude_remote_control"] } : {}),
     ...normalizePool(m["pool"]),
     env: normalizeSeatEnv(m["env"]),
     cwd: m["cwd"] as string,
     restorePolicy: m["restore_policy"] as string | undefined,
+    ...(typeof m["keep_alive"] === "boolean" ? { keepAlive: m["keep_alive"] } : {}),
     // OPR.0.5.6.20 A5 — aliases normalize at ingestion; absent stays undefined so the
     // resolver's F-6 default remains the one authority for absence.
     compactionStrategy: m["compaction_strategy"] !== undefined
@@ -1406,6 +1440,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     ...(typeof m["append_system_prompt_file"] === "string" ? { appendSystemPromptFile: m["append_system_prompt_file"] } : {}),
     ...(Array.isArray(m["plugin_dirs"]) ? { pluginDirs: m["plugin_dirs"] as string[] } : {}),
     ...(Array.isArray(m["plugin_channels"]) ? { pluginChannels: m["plugin_channels"] as string[] } : {}),
+    ...(m["cold_start"] === undefined ? {} : { coldStart: m["cold_start"] as boolean }),
   }));
 
   const edges = Array.isArray(raw["edges"])
@@ -1436,6 +1471,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
       } : undefined,
     } : undefined,
     startup: raw["startup"] ? normalizeStartupBlock(raw["startup"]) : undefined,
+    ...(raw["cold_start"] === undefined ? {} : { coldStart: raw["cold_start"] as boolean }),
     members,
     edges,
   };
@@ -1444,7 +1480,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
 // -- Legacy flat-node RigSpec validation (pre-reboot) --
 // TODO: Remove when AS-T08b/AS-T12 migrate all consumers
 
-const LEGACY_KNOWN_RUNTIMES = new Set(["claude-code", "codex", "pi", "omp"]);
+const LEGACY_KNOWN_RUNTIMES = new Set(["claude-code", "codex", "pi", "omp", "omp-tui"]);
 const LEGACY_KNOWN_RESTORE_POLICIES = new Set(["resume_if_possible", "relaunch_fresh", "checkpoint_only"]);
 
 export class LegacyRigSpecSchema {
@@ -1532,7 +1568,7 @@ export class LegacyRigSpecSchema {
         }
         if (node["launch_wrapper"] !== undefined) {
           if (!isLaunchWrapperRuntime(node["runtime"])) {
-            errors.push(`nodes.${nodeWhere}.launch_wrapper: only valid when runtime is "pi", "codex", "claude-code" or a supported community harness`);
+            errors.push(`nodes.${nodeWhere}.launch_wrapper: only valid when runtime is "pi", "omp-tui", "codex", "claude-code" or a supported community harness`);
           }
           try { validateLaunchWrapper(node["launch_wrapper"], `nodes.${nodeWhere}.launch_wrapper`); }
           catch (error) { errors.push((error as Error).message); }
@@ -1545,6 +1581,10 @@ export class LegacyRigSpecSchema {
           if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.statusline_throttle: only valid when runtime is "claude-code"`);
           try { validateSpecStatuslineThrottle(node["statusline_throttle"], `nodes.${nodeWhere}.statusline_throttle`); }
           catch (error) { errors.push((error as Error).message); }
+        }
+        if (node["claude_remote_control"] !== undefined) {
+          if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_remote_control: only valid when runtime is "claude-code"`);
+          if (typeof node["claude_remote_control"] !== "boolean") errors.push(`nodes.${nodeWhere}.claude_remote_control: must be true or false`);
         }
         if (node["effort"] !== undefined) {
           if (typeof node["effort"] !== "string" || !node["effort"].trim()) {
@@ -1618,6 +1658,7 @@ export class LegacyRigSpecSchema {
       ...(n["launch_wrapper"] === undefined ? {} : { launchWrapper: validateLaunchWrapper(n["launch_wrapper"]) }),
       ...(n["process_limits"] === undefined ? {} : { processLimits: validateProcessLimits(n["process_limits"]) }),
       ...(n["statusline_throttle"] === undefined ? {} : { statuslineThrottle: validateSpecStatuslineThrottle(n["statusline_throttle"]) }),
+      ...(typeof n["claude_remote_control"] === "boolean" ? { claudeRemoteControl: n["claude_remote_control"] } : {}),
       cwd: (n["cwd"] as string) ?? undefined,
       surfaceHint: (n["surface_hint"] as string) ?? undefined,
       workspace: (n["workspace"] as string) ?? undefined,
