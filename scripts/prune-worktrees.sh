@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Remove worktrees and local branches whose work already landed through a
-# merged PR. Dry run by default: prints a
+# merged PR or a verified cherry-pick. Dry run by default: prints a
 # verdict per candidate and leaves worktrees and local branches intact.
 #
 # Usage (from the main checkout or any worktree):
 #   ./scripts/prune-worktrees.sh [--apply] [--include-runtime] [--include-empty]
 #
 #   --apply            remove what the dry run marks "prune"
-#   --include-runtime  also judge .claude/worktrees and .codex/worktrees; one
-#                      with no commits of its own (detached or not) goes once
-#                      its git state has been idle for a day
+#   --include-runtime  also judge .claude/worktrees and .codex/worktrees,
+#                      including named branches verified as cherry-picked.
+#                      A checkout with no commits of its own goes after a day.
 #   --include-empty    also remove clean branches with no commits beyond
 #                      origin/main (a fresh worktree someone may be about to use)
 #
@@ -28,6 +28,8 @@
 # - Status reads take no optional locks, so scanning never rewrites a worktree's
 #   index and makes it look recently used.
 # - Only same-repository PR heads qualify. A fork can reuse a branch name.
+# - For cherry-picks, require matching patches AND identical touched paths on
+#   origin/main. Preserve the original tip locally at refs/pruned-cherry-picks/<oid>.
 # - No remote deletion: the fetch below only updates local tracking refs.
 
 set -euo pipefail
@@ -38,7 +40,7 @@ for arg in "$@"; do
     --apply) apply=1 ;;
     --include-runtime) runtime=1 ;;
     --include-empty) empty=1 ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -61,7 +63,8 @@ git fetch origin --prune --quiet
 merged_prs=$(gh pr list --repo "$(git remote get-url origin)" --state merged --limit 2000 --json headRefName,headRefOid,isCrossRepository \
   --jq '.[] | select(.isCrossRepository == false) | "\(.headRefName) \(.headRefOid)"')
 [[ -n "$merged_prs" ]] || { echo "gh returned no merged PRs; refusing to judge" >&2; exit 1; }
-mainline=$(git rev-list --first-parent origin/main)
+main_tip=$(git rev-parse --verify refs/remotes/origin/main)
+mainline=$(git rev-list --first-parent "$main_tip")
 read_cwds() {
   local output
   output=$(lsof -d cwd -Fn 2>/dev/null) || { echo "lsof failed; refusing to judge" >&2; exit 1; }
@@ -133,7 +136,28 @@ recent() {
   admin=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 0
   [[ -n $(find "$admin/HEAD" "$admin/index" "$admin/logs/HEAD" -mmin "-$runtime_idle_minutes" 2>/dev/null) ]]
 }
-on_main() { git merge-base --is-ancestor "$1" origin/main; }
+on_main() { git merge-base --is-ancestor "$1" "$main_tip"; }
+
+verified_cherry_pick() { # TIP
+  local tip=$1 range="$main_tip..$1" count patches sign oid touched seen=0
+  # Cherry omits merges. Demand a nonempty, complete set of nonempty patches.
+  count=$(git rev-list --count "$range") || return 1
+  [[ $count -gt 0 ]] || return 1
+  patches=$(git cherry "$main_tip" "$tip") || return 1
+  while read -r sign oid; do
+    [[ $sign == - && -n "$oid" ]] || return 1
+    touched=$(git diff-tree --no-commit-id --name-only "$oid") || return 1
+    [[ -n "$touched" ]] || return 1
+    seen=$((seen + 1))
+  done <<<"$patches"
+  [[ $seen == "$count" ]] || return 1
+
+  # Patch IDs ignore whitespace and survive reverts. Compare the actual trees
+  # for every touched path, including both sides of renames and deletions.
+  git rev-list "$range" |
+    git diff-tree --stdin --no-commit-id -r --no-renames --name-only -z |
+    xargs -0 git --literal-pathspecs diff --quiet --ignore-submodules=none "$main_tip" "$tip" --
+}
 verdict() { printf '%-6s %-70s %s\n' "$1" "$2" "$3"; }
 # This shell works in the main checkout. If lsof cannot see that, it cannot see
 # anyone working in a worktree either.
@@ -146,7 +170,7 @@ judge_worktree() {
   # git lists the main checkout first.
   if [[ $main_checkout == 1 ]]; then main_checkout=0; return 0; fi
   [[ -z "$prunable" ]] || { verdict prune "$wt" "directory is gone"; stale=1; return 0; }
-  local owned=0 label=${branch:-detached}
+  local owned=0 picked=0 label=${branch:-detached}
   if [[ "$wt" == */.claude/worktrees/* || "$wt" == */.codex/worktrees/* ]]; then
     [[ $runtime == 1 ]] || { verdict keep "$wt" "runtime-owned (--include-runtime)"; return 0; }
     owned=1
@@ -166,10 +190,13 @@ judge_worktree() {
   elif on_main "$head"; then
     [[ $empty == 1 ]] || { verdict keep "$wt" "no commits beyond main, --include-empty ($branch)"; return 0; }
     verdict prune "$wt" "no commits beyond main ($branch)"
+  elif [[ $owned == 1 && -n "$branch" ]] && verified_cherry_pick "$head"; then
+    verdict prune "$wt" "verified cherry-pick ($branch)"
+    picked=1
   else
     verdict keep "$wt" "unmerged commits ($label)"; return 0
   fi
-  pruned_trees+=("$wt|$branch|$head")
+  pruned_trees+=("$picked|$wt|$branch|$head")
 }
 
 wt='' head='' branch='' locked='' prunable=''
@@ -204,6 +231,7 @@ if [[ $apply == 0 ]]; then
 fi
 
 for entry in ${pruned_trees[@]+"${pruned_trees[@]}"}; do
+  picked=${entry%%|*} entry=${entry#*|}
   head=${entry##*|} entry=${entry%|*}
   wt=${entry%|*} branch=${entry##*|}
   read_cwds
@@ -213,13 +241,27 @@ for entry in ${pruned_trees[@]+"${pruned_trees[@]}"}; do
     echo "skipped $wt: changed since the scan"
     continue
   fi
+  if [[ $picked == 1 ]]; then
+    if [[ $(git rev-parse --verify refs/remotes/origin/main) != "$main_tip" ]] ||
+       ! git update-ref "refs/pruned-cherry-picks/$head" "$head"; then
+      echo "skipped $wt: main changed or original tip could not be saved"
+      continue
+    fi
+    echo "saved $branch at refs/pruned-cherry-picks/$head"
+  fi
   if ! archive_ignored "$wt" "$head"; then
     echo "skipped $wt: could not archive ignored payload"
     archive_failed=1
     continue
   fi
   if git worktree remove "$wt"; then
-    [[ -z "$branch" ]] || git branch -D --quiet "$branch"
+    if [[ -n "$branch" ]]; then
+      if [[ $(git rev-parse --verify "refs/heads/$branch") != "$head" ]]; then
+        echo "removed $wt but kept changed branch $branch"
+        continue
+      fi
+      git branch -D --quiet "$branch"
+    fi
     echo "removed $wt${branch:+ and $branch}"
   fi
 done
