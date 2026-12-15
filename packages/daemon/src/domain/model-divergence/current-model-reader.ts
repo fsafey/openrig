@@ -1,7 +1,8 @@
 import type { AgentActivityStore } from "../agent-activity-store.js";
 import { FRESHNESS_THRESHOLD_MS } from "../context-usage-store.js";
 import { observeCodexRebuildPermissions } from "../codex-rebuild-permissions.js";
-import { realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import type { SessionRegistry } from "../session-registry.js";
 import type { SeatIdentityStore } from "../seat-identity-store.js";
 import type { ContextUsageStore } from "../context-usage-store.js";
@@ -39,6 +40,7 @@ interface Deps {
   sessions: Pick<SessionRegistry, "currentOccupantTenure" | "getBindingForNode" | "currentOccupantGenerationForSession" | "isOccupantContinuedByAdoption">;
   identities: Pick<SeatIdentityStore, "getForNode">;
   context: Pick<ContextUsageStore, "readSidecar">;
+  claudeProject?: (nodeId: string) => { root: string; cwd: string } | null;
   codexRollout: (threadId: string, sessionName: string, reporting: boolean) => string | null;
   piRunner: (sessionName: string, runtime?: "pi" | "omp") => PiOccupantRecordInput["runner"];
   ompTuiState?: (sessionName: string) => OmpSeatState | null;
@@ -83,10 +85,22 @@ export class CurrentModelReader {
       const sidecar = this.deps.context.readSidecar(seat.sessionName);
       return resolveIdentityVerifiedClaudeRecord({ ...this.occupant(seat),
         identity: this.deps.identities.getForNode(seat.nodeId), sidecar: sidecar.ok ? sidecar.data : null,
-      }, native, (path) => { try { return statSync(path).isFile(); } catch { return false; } });
+      }, native, (path) => { try { return statSync(path).isFile(); } catch { return false; } },
+      reporting ? id => this.projectTranscript(seat.nodeId, id) : undefined);
     }
     if (seat.runtime === "pi" || (reporting && seat.runtime === "omp")) return this.selectPi(seat, native);
     return { ok: false, reason: "runtime has no supported native model reader" };
+  }
+
+  private projectTranscript(nodeId: string, id: string): string | null {
+    const project = this.deps.claudeProject?.(nodeId);
+    if (!project || !isAbsolute(project.cwd) || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) return null;
+    try {
+      const cwd = realpathSync(project.cwd);
+      const dir = resolve(cwd, project.root, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+      const file = join(dir, `${id}.jsonl`);
+      return lstatSync(dir).isDirectory() && lstatSync(file).isFile() ? file : null;
+    } catch { return null; }
   }
 
   private occupant(seat: Seat) {

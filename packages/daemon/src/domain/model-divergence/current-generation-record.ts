@@ -243,6 +243,7 @@ export async function resolveIdentityVerifiedClaudeRecord(
   input: ClaudeOccupantRecordInput,
   deps: Pick<CurrentGenerationDeps, "getPanePid" | "listProcesses">,
   isReadableRecord: (path: string) => boolean,
+  projectRecord?: (verifiedId: string) => string | null,
 ): Promise<ClaudeRecordSelection> {
   if (!input.generation) {
     return { ok: false, reason: `current occupant generation is unknown for ${input.sessionName}` };
@@ -327,11 +328,13 @@ export async function resolveIdentityVerifiedClaudeRecord(
   // Legacy sidecars have no occupant-generation stamp. They may locate the project transcript
   // directory, but the verified pane's own launch id chooses the file. No registry token and no
   // mtime participate in this decision.
-  if (sidecarPath) {
-    const panePath = sidecarId === paneId ? sidecarPath : join(dirname(sidecarPath), `${paneId}.jsonl`);
-    if (isReadableRecord(panePath)) {
-      return { ok: true, id: paneId, path: panePath, source: "verified-pane-argument" };
-    }
+  // A custom statusLine can leave no collector sidecar. Reporting may then locate this
+  // exact launch id in the seat's own project, after all the same live identity checks.
+  const panePath = sidecarPath
+    ? (sidecarId === paneId ? sidecarPath : join(dirname(sidecarPath), `${paneId}.jsonl`))
+    : projectRecord?.(paneId);
+  if (panePath && isReadableRecord(panePath)) {
+    return { ok: true, id: paneId, path: panePath, source: "verified-pane-argument" };
   }
   return {
     ok: false,

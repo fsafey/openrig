@@ -1826,6 +1826,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       readThreadIdByPid: async (pid, identity) => readThreadIdAcrossHomes(
         [modelThreads, ...declaredRuntimeHomes(db, "codex").filter(home => home !== configuredCodexHome).map(modelThreadsFor)], pid, identity),
     },
+    claudeProject: nodeId => {
+      const cwd = rigRepo.getNode(nodeId)?.cwd;
+      return cwd ? { cwd, root: claudeConfigRootFor(db, nodeId) } : null;
+    },
     codexRollout: (threadId, sessionName, reporting) => reporting
       ? contextUsageStore.readCodexTranscriptPath(threadId)
       : contextUsageStore.readCodexAndNormalize({ threadId, sessionName }).transcriptPath,
