@@ -16,6 +16,20 @@ describe("runtimeExitStep", () => {
 });
 
 describe("exitPaneRuntime (#3901)", () => {
+  it.each([true, false])("accepts a wrapped, hintless Codex 0.174 footer only with the exact /exit completion (%s)", async exact => {
+    const pane = codexPane();
+    const rule = "─".repeat(80);
+    pane.afterTyping = text => ({
+      cursor: { x: 7, y: 2, width: 80, height: 6 }, inMode: false,
+      screen: [exact ? "› /exit  exit Codex" : "› /other  other option", rule, "› " + text, rule,
+        "  11111111-1111-4111-8111-111111111111 · ~/Project/openrig-foundation-workspace/",
+        "  teams/relay/lead · GPT-6.2-Sol high · Context 6% used · weekly 96% left"].join("\n"),
+    });
+    const outcome = await exitPaneRuntime(pane.tmux(), { pane: "%1", inputTarget: "%1", runtime: "codex" }, timing, pane.list);
+    expect(outcome).toMatchObject({ state: "exited", path: exact ? "graceful" : "forced" });
+    expect(pane.effects.includes("keys Enter")).toBe(exact);
+  });
+
   it("observes the agent's exit apart from the pane's: a pane still alive after the agent exits is retired, and the report is the agent's", async () => {
     const pane = claudePane();
     const tmux = pane.tmux();

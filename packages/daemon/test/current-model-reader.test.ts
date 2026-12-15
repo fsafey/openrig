@@ -2,7 +2,7 @@ import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
@@ -19,7 +19,7 @@ import { ModelDivergenceMonitor } from "../src/domain/model-divergence/model-div
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { vi.restoreAllMocks(); for (const fn of cleanup.splice(0).reverse()) fn(); });
-function fixture(runtime = "claude-code", bulk = true) {
+function fixture(runtime = "claude-code", bulk = true, collector = true) {
   const db = createFullTestDb(); cleanup.push(() => db.close());
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "observed-model-"))); cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const rigs = new RigRepository(db), sessions = new SessionRegistry(db), identities = new SeatIdentityStore(db);
@@ -59,7 +59,8 @@ function fixture(runtime = "claude-code", bulk = true) {
     model: "openrouter/z-ai/glm-5.3", updatedAt: stamp };
   const ompTuiState = vi.fn(() => ({ ...ompState }));
   const reader = new CurrentModelReader({ sessions, identities, runnerObservations: reports, ompTuiState,
-    context: { readSidecar: () => ({ ok: true, data: { session_id: id, session_name: "editor@studio", transcript_path: fallbackPath, sampled_at: stamp, occupant_generation: tenure.generationUuid } }) } as never,
+    claudeProject: () => ({ root: dir, cwd: dir }),
+    context: { readSidecar: () => !collector ? { ok: false } : ({ ok: true, data: { session_id: id, session_name: "editor@studio", transcript_path: fallbackPath, sampled_at: stamp, occupant_generation: tenure.generationUuid } }) } as never,
     codexRollout: () => fallbackPath, piRunner: () => ({ state: { ready: true, launchId: "launch", sessionFile: path }, sessionsDir: dir, entryPath: `${dir}/pi-runner.mjs`, stateRoot: dir }),
     readAllPaneProcesses: bulk ? readAllPaneProcesses : undefined, census, now: () => boot + 60_000, native: { getPanePid, listProcesses: () => census.list(), readThreadIdByPid: thread },
   });
@@ -91,6 +92,20 @@ it.each([["observe", "revoke"], ["observeInventory", "revoke"], ["observe", "rep
   const completed = await pending;
   expect(Array.isArray(completed) ? completed[0] : completed).toMatchObject({ status: "unknown", model: null });
   expect(await f.reader.observe(f.input)).toMatchObject(change === "revoke" ? { status: "unknown", model: null } : { status: "observed", model: "replacement/model" });
+});
+
+it.each(["--session-id", "--resume"])("locates only the verified Claude %s in the seat project without a collector", async flag => {
+  const f = fixture("claude-code", true, false);
+  f.processRows[1]!.command = "claude " + flag + " " + f.id;
+  const project = join(f.dir, "projects", f.dir.replace(/[^a-zA-Z0-9]/g, "-"));
+  mkdirSync(project, { recursive: true });
+  const observe = async () => (await f.reader.observeInventory([f.input]))[0];
+  writeFileSync(join(project, "other.jsonl"), f.claudeRecord(f.stamp, "other-model"));
+  expect(await observe()).toMatchObject({ status: "unknown" });
+  writeFileSync(join(project, f.id + ".jsonl"), f.claudeRecord());
+  expect(await observe()).toMatchObject({ status: "observed", model: "response-model", source: "claude-assistant-response" });
+  f.processRows.push({ ...f.processRows[1]!, pid: 30, command: "claude --session-id 22222222-2222-4222-8222-222222222222" });
+  expect(await observe()).toMatchObject({ status: "unknown", reason: "record-identity-missing-or-ambiguous" });
 });
 
 it("reads an inventory from a process listing the caller already made, without another census", async () => {

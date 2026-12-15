@@ -55,7 +55,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const submitted: string[] = [];
     const calls: string[] = [];
     // What happens at the seat meanwhile: a caller giving up, or a person at its terminal.
-    const at: { capture?: (lines: number | undefined) => void; enter?: () => void; adapterCheck?: () => Promise<void> } = {};
+    const at: { sleep?: () => void; capture?: (lines: number | undefined) => void; enter?: () => void; adapterCheck?: () => Promise<void> } = {};
     // Claude 2.1.330 draws a multi-line paste as `[Pasted text #N +M lines]`, M the paste's newline count.
     const drawn = () => state.label || state.composer;
     // Codex draws the input itself, its first row after `› ` and later rows indented two columns, or its placeholder.
@@ -108,7 +108,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     // One transport, as the daemon has: what it remembers of its own leftover lasts from one send to the next.
     const setting: { deliver?: boolean } = {};
     const slept: number[] = [];
-    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, sleep: async (ms) => { slept.push(ms); },
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, sleep: async (ms) => { slept.push(ms); at.sleep?.(); },
       deliverOverDraft: () => setting.deliver ?? true });
     return { transport, setting, tmux, submitted, calls, state, hook, at, slept: () => slept.reduce((a, b) => a + b, 0) };
   }
@@ -236,6 +236,21 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
   });
 
   // Before #14 on Codex: "a Codex seat is unchanged: one Enter, no confirmation". It now has the same confirmation.
+  it.each([true, false])("Codex: late verification requires a still-clear composer (%s)", async clear => {
+    const s = seat({ runtime: "codex", reports: false });
+    s.at.capture = lines => {
+      if (lines === 200 && s.submitted.length) s.at.sleep = () => {
+        if (!clear) s.state.composer = ENVELOPE;
+        s.hook("UserPromptSubmit");
+      };
+    };
+    const result = await send(s, ENVELOPE, { verify: true });
+    expect(result.submission).toBe(clear ? "reported" : "unconfirmed");
+    expect(result.verified).toBe(clear);
+    expect(s.submitted).toEqual([ENVELOPE]);
+    expect(s.calls.filter(c => c === "enter")).toHaveLength(1);
+  });
+
   it("Codex: a lost Enter on OpenRig's message gets one more Enter, and Codex's report confirms it", async () => {
     const s = seat({ runtime: "codex", lost: 1 });
     const result = await send(s, ENVELOPE);

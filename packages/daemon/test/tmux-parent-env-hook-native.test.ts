@@ -54,7 +54,8 @@ describe.skipIf(process.platform === "win32")("parent-session cleanup with an af
     } finally {
       // This socket belongs to this test, never the user's terminal server.
       await runFile("tmux", ["-S", socket, "kill-server"], { env }).catch(() => {});
-      fs.rmSync(temp, { recursive: true, force: true });
+      // The private server can still be removing its socket as kill-server returns.
+      fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     }
   });
 });

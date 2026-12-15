@@ -662,6 +662,7 @@ export function inspectComposerInput(snapshot: ComposerSnapshot | null, runtime:
       end = close;
     } else {
       end = codexFooterSeparator(lines);
+      if (end >= 0 && !codexFrameMatches(lines, start, end)) continue;
       if (end < 0) {
         // Keep the older one-row status/context footer shapes.
         for (let i = start + 1; i < lines.length; i++) {
@@ -1658,13 +1659,20 @@ const CODEX_COLLAPSED_PASTE = /^\[PastedContent(\d+)chars\]$/;
 const CODEX_STATUS_CONTINUATION_ROW = /^ {2}[^\s›»❯>]/;
 const CODEX_STATUS_LINE_WRAPPED_ROWS = 2;
 
+// Codex 0.174 encloses the input in two matching horizontal rules. Only a pair directly
+// enclosing the prompt and its continuations can replace the older blank separator.
+const CODEX_BOX_RULE = /^─{10,}$/;
+function codexFrameMatches(lines: string[], prompt: number, separator: number): boolean {
+  return !lines[separator]!.trim() || (prompt > 0 && lines[prompt - 1] === lines[separator] && /^[›»]/.test(lines[prompt]!));
+}
+
 /** The supported status/path + optional hint footer ends at the visible bottom.
  * Share only its boundary: capture's placeholder heuristic is not close authority. */
 function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   let last = lines.length - 1;
   while (last >= 0 && !lines[last]!.trim()) last--;
   let footerStart = last;
-  while (footerStart > 0 && lines[footerStart - 1]!.trim()) footerStart--;
+  while (footerStart > 0 && lines[footerStart - 1]!.trim() && !CODEX_BOX_RULE.test(lines[footerStart - 1]!)) footerStart--;
   const footer = lines.slice(footerStart, last + 1);
   // The hint row is the footer's last; rows between it and the status line's first are that line's own wrapped rows
   // (#14): Codex 0.171 wraps a status line wider than the pane over the rows its area allows, so an unattached seat's
@@ -1675,23 +1683,30 @@ function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   const wrapped = footer.slice(1, footer.length - hints);
   const chosenStatusLine = hints === 1 && wrapped.length === 0 && CODEX_CHOSEN_STATUS_LINE.test(footer[0]!)
     && !CODEX_HINT_ROW.test(footer[0]!) && !numbered.test(footer[0]!.trimStart());
-  if (last < 0 || hints > 1 || wrapped.length > CODEX_STATUS_LINE_WRAPPED_ROWS || (wrapped.length > 0 && hints !== 1)
+  // The selected /exit completion replaces the hint on 0.174. Only the exact menu,
+  // command and matching borders may stand in for that hint on a wrapped footer.
+  const exitCompletion = hints === 0 && lines[footerStart - 4] === "› /exit  exit Codex"
+    && lines[footerStart - 2] === "› /exit" && CODEX_BOX_RULE.test(lines[footerStart - 1] ?? "")
+    && lines[footerStart - 3] === lines[footerStart - 1];
+  if (last < 0 || hints > 1 || wrapped.length > CODEX_STATUS_LINE_WRAPPED_ROWS || (wrapped.length > 0 && hints !== 1 && !exitCompletion)
     || !wrapped.every((row) => CODEX_STATUS_CONTINUATION_ROW.test(row) && !numbered.test(row.trimStart()))
     || !(codexStatusLine(footer[0]!, allowNativePath) || chosenStatusLine)) return -1;
   const separator = footerStart - 1;
-  return separator >= 1 && !lines[separator]!.trim() ? separator : -1;
+  return separator >= 1 ? separator : -1;
 }
 
 /** The current Codex input box: its normalized text ("" when empty), its rows as drawn (the prompt glyph removed)
  *  and where its prompt row is, or null when the layout is not the recognized one (another footer, a selector, no
- *  blank separator, an older TUI). */
+ *  matching separator, an older TUI). */
 function codexInputBox(pane: string, allowNativePath = true): { text: string; rows: string[]; lines: string[]; inputAt: number } | null {
   const lines = pane.split("\n");
   const separator = codexFooterSeparator(lines, allowNativePath);
   if (separator < 0) return null;
   const promptClass = composerPromptClassForRuntime("codex");
   const inputAt = findComposerInputLineIndex(lines.slice(0, separator), promptClass);
-  if (inputAt < 0 || composerNumberedChoicePattern(promptClass).test(lines[inputAt]!.trimStart())) return null;
+  if (inputAt < 0 || !codexFrameMatches(lines, inputAt, separator) || composerNumberedChoicePattern(promptClass).test(lines[inputAt]!.trimStart())) return null;
+  // Treat the opening border as spacing in the private copy used for busy, queued and idle checks.
+  if (lines[separator]!.trim()) lines[inputAt - 1] = "";
   const rows = lines.slice(inputAt, separator);
   // Only indented continuation rows belong to the input; anything else is not an input box.
   if (rows.slice(1).some((row) => row.trim() && !/^\s/.test(row))) return null;
@@ -2098,7 +2113,7 @@ function codexSeatIdle(pane: string): boolean {
 // rust-v0.167.0...rust-v0.167.2). A later patch, a prerelease or a later minor is another version until it's checked.
 const RECORDED_CLIENT_VERSIONS: Record<"claude-code" | "codex", RegExp> = {
   "claude-code": /^2\.1\.296$/,
-  codex: /^(?:0\.160\.0|0\.167\.[0-2])$/,
+  codex: /^(?:0\.160\.0|0\.167\.[0-2]|0\.174\.0)$/,
 };
 const VISIBLE_CLIENT_VERSION: Record<"claude-code" | "codex", RegExp[]> = {
   "claude-code": [/Claude Code v(\d[\w.+-]*)/g],
@@ -4687,6 +4702,7 @@ export class SessionTransport {
     if (promptSubmit) {
       try {
         submission = await this.confirmTypedSubmission({ sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text, pastedAt, watch: promptSubmit,
+          waitForReport: !!opts?.verify && !inputBoxRuntime,
           ...(opts?.expectedActivity === undefined ? { enter: guardedEnter } : {}) });
       } catch (error) {
         submission = { state: "unconfirmed", retries: 0, staged: false, reason: `OpenRig couldn't observe it (${error instanceof Error ? error.message : String(error)})` };
@@ -4768,7 +4784,7 @@ export class SessionTransport {
    *  whose hooks don't report, is confirmed from its input box. Without a report, the input box is looked at: an empty box waits for the report (a paste drawn late, its Enter lost, #4096), and OpenRig's own text
    *  still there gets the guarded Enter again, at most STARTUP_SUBMIT_RETRIES times. Nothing is ever typed again. */
   private async confirmTypedSubmission(input: { sessionName: string; readTarget: string; runtime: "claude-code" | "codex"; text: string;
-    pastedAt: number; watch: PromptSubmitWatch; enter?: GuardedEnter }): Promise<TypedSubmission> {
+    pastedAt: number; watch: PromptSubmitWatch; waitForReport?: boolean; enter?: GuardedEnter }): Promise<TypedSubmission> {
     const { sessionName, readTarget, runtime, text, pastedAt, watch } = input;
     const harness = runtime === "codex" ? "Codex" : "Claude";
     const result = (r: TypedSubmission): TypedSubmission => ({ ...r, harness });
@@ -4794,7 +4810,19 @@ export class SessionTransport {
     for (;;) {
       let seen = await look();
       if (runtime === "codex" && !ownStillThere(seen)) {
-        if (seen === "clear") return { state: watch.submitted ? "reported" : "clear", retries };
+        if (seen === "clear") {
+          // A resumed occupant's first submit hook can arrive after the 200 ms box read.
+          // On verified sends allow a bounded wait, then confirm the box is still clear.
+          // A late report alone never authorizes another Enter.
+          if (watch.submitted) return { state: "reported", retries };
+          if (input.waitForReport && await watch.wait(SUBMIT_REPORT_FIRST_LOOK_MS)) {
+            const latest = await look();
+            if (latest === "clear") return { state: "reported", retries };
+            return result({ state: "unconfirmed", retries, staged: ownStillThere(latest),
+              reason: again("its input box no longer read clear when its submission report arrived") });
+          }
+          return { state: "clear", retries };
+        }
         return result({ state: "unconfirmed", retries, staged: false,
           reason: again(seen === "unreadable" ? "its input box couldn't be read" : "its input box did not confirm that this message was submitted") });
       }
