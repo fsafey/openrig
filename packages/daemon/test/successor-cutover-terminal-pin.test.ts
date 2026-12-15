@@ -1,3 +1,4 @@
+import { renamedNode } from "./helpers/renamed-node.js";
 import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -64,9 +65,7 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
     const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", cwd: home });
 
     // A foreground executable named claude, under the pane's shell (this Node, renamed: it ends on TERM and HUP).
-    const agent = path.join(home, "claude");
-    fs.copyFileSync(fs.realpathSync(process.execPath), agent);
-    fs.chmodSync(agent, 0o755);
+    const agent = renamedNode(home, "claude");
     const runAgent = (ms: number, setup = "") => `${shellQuote(agent)} -e ${shellQuote(`${setup}setTimeout(() => {}, ${ms})`)}`;
     await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, `${runAgent(300_000)}; :`);
     const pane = (await tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_id}")).split("\n")[0]!;

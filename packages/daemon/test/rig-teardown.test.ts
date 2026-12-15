@@ -1,3 +1,4 @@
+import { renamedNode } from "./helpers/renamed-node.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
 import { noServerTerminal } from "./helpers/no-server-terminal.js";
@@ -2155,9 +2156,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
     });
     try {
       // A foreground executable named claude. Use this Node, since a multicall sleep (e.g. uutils) rejects a renamed argv[0].
-      agent = path.join(h.home, "claude");
-      fs.copyFileSync(fs.realpathSync(process.execPath), agent);
-      fs.chmodSync(agent, 0o755);
+      agent = renamedNode(h.home, "claude");
       await h.tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${h.node.id}`, `${shellQuote(agent)} -e ${shellQuote("setTimeout(() => {}, 300000)")}`);
       await h.bind();
       const result = await h.teardown();

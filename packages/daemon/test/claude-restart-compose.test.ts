@@ -1,6 +1,7 @@
 // #3766 — composing a Claude seat's in-place restart: the running launch is kept, and only the hook bridge's hooks are
 // set or cleared to what OpenRig selects now. OpenRig's status line is the launch telemetry step's (after #3916), so a
 // status line in the running settings is left as it runs here.
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
@@ -14,7 +15,7 @@ afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 const script = nodePath.join(dir, "claude-hook-bridge.cjs");
 fs.writeFileSync(script, "");
 
-const node = process.execPath;
+const node = durableNodeExecutable();
 const quoted = (mode: string) => [node, script, mode].map(shellQuote).join(" ");
 const waiter = { type: "command", command: quoted("waiter"), asyncRewake: true, timeout: 7200 };
 const turn = { type: "command", command: quoted("turn"), timeout: 5 };

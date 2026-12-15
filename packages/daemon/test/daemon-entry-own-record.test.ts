@@ -1,3 +1,4 @@
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Server } from "node:net";
@@ -80,7 +81,7 @@ describe("the daemon run as the entry (#4101)", () => {
       const entry = runEntry(port, extra);
       await ready(entry, port);
       const file = join(scaffold!.openrigHome, "activity-endpoint.json");
-      const command = [process.execPath, resolve(HERE, "../../cli/dist/bin-wrapper.js")];
+      const command = [durableNodeExecutable(), resolve(HERE, "../../cli/dist/bin-wrapper.js")];
       expect(JSON.parse(readFileSync(file, "utf8")).rigCommand).toEqual(command);
       entry.child.kill("SIGTERM");
       expect((await entry.exited).code).toBe(0);

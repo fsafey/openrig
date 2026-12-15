@@ -1,3 +1,4 @@
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
@@ -48,7 +49,7 @@ describe("Claude kernel inspection permissions", () => {
     const settings = JSON.parse(operationalLaunchArgs("claude-code", kind === "kernel"
       ? { kernelAuthority: true } : { teamPermissionDefault: true })[1]);
     const hook = settings.hooks.PreToolUse[0].hooks[0];
-    expect(hook.command).toBe([process.execPath, asset, kind].map(shellQuote).join(" "));
+    expect(hook.command).toBe([durableNodeExecutable(), asset, kind].map(shellQuote).join(" "));
     const legacy = Buffer.from(JSON.stringify(kind === "kernel"
       ? { allow: ["Bash(rig:*)"], ask: [] } : { allow: ["Bash(rig:*)"], ask: ["Bash(rig down:*)"] })).toString("base64");
     for (const [command, expected] of [["rig down demo", kind === "kernel" ? "allow" : "ask"],

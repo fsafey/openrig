@@ -1,6 +1,7 @@
 // The context collector's status line is provisioned on every context poll. When the seat's
 // .claude/settings.local.json already holds it, nothing is written: the file keeps its bytes, mtime and inode. Through
 // the same real filesystem operations the daemon uses, in a temporary seat directory.
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
@@ -37,7 +38,7 @@ function seat() {
   };
   const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, fsOps, stateDir: state, collectorAssetPath: asset });
   const settings = nodePath.join(cwd, ".claude", "settings.local.json");
-  const command = `exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(state))} `
+  const command = `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(state))} `
     + `${shellQuote(nodePath.join(state, "state", "context-usage"))} ${shellQuote(nodePath.join(state, "state", "provider-usage"))}`;
   const poll = () => adapter.ensureContextCollector({ cwd, tmuxSession: "seat@rig" });
   const collector = contextCollectorPath(state);
