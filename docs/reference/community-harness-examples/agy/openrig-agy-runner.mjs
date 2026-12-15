@@ -2,14 +2,13 @@
 // Example OpenRig runner for the Antigravity CLI (agy) over `agy acp`, not installed by OpenRig. Adapted from an earlier
 // version of the dsh example runner (community-harness-examples/dsh/) and checked once with agy 1.5.13 on a Gemini API key.
 // ACP protocol 1, Node 22 or later, no dependencies. Setup arrives as arguments, because the pane has a minimal environment:
-//   openrig-agy-runner.mjs [--agy-home DIR] [--agy PATH] [--key-file PATH] [--model ID] [--rig-path DIR]
+//   openrig-agy-runner.mjs [--agy-home DIR] [--agy PATH] [--subscription | --key-file PATH --model ID] [--rig-path DIR]
 //
 // It follows docs/reference/harness-runner-contract.md: it hosts `agy acp` over ACP on stdio, writes the
 // launch record once the conversation is open, turns each submitted block into one prompt, reports turn boundaries as
 // activity hooks with a working beat through a long, quiet turn, cancels on /abort or Ctrl-C, and sends permission
-// requests to OpenRig: a person answers, or OpenRig permits when no one can be asked, and so does the runner when OpenRig
-// can't answer (refusing and holding needs input only when the seat opted in to refusal). Copy it and maintain it as your
-// own.
+// requests to OpenRig. --subscription requires a person's answer. The API-key example keeps OpenRig's default permit
+// when no one can be asked. Copy it and maintain it as your own.
 
 import { execFileSync, spawn } from "node:child_process";
 import { readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
@@ -28,11 +27,11 @@ const WORK_BEAT_MS = 10_000;
 const ACTIVE_EVERY_MS = 15_000;
 const POST_TIMEOUT_MS = 2_000;
 const WAIT_SECONDS = 25;
-const READ_TRIES = 3; // reads in a row that get no answer before the runner permits
+const READ_TRIES = 3; // reads in a row that get no answer before falling back to the preset policy
 // Refusals that say the request certainly isn't the seat's current occupant's live one: cancel it, and hold nothing.
 const NOT_LIVE = ["stale_generation", "activity_grant_wrong_seat", "activity_grant_stale"];
 // A read's states that end the request, answered cancelled (an `answered` that reaches there names an option agy didn't
-// offer). Any other state, like an unlisted status, permits.
+// offer). Any other state falls back to the preset policy.
 const ENDED = ["refused", "withdrawn", "stale", "answered"];
 const CANCELLED = { outcome: { outcome: "cancelled" } };
 // The most pages of agy's session list read before a resume; a longer list decides nothing.
@@ -244,13 +243,40 @@ async function main() {
     runtime: NAME, generation: env.OPENRIG_OCCUPANT_GENERATION });
   const agentEnv = { ...env, HOME: home };
   delete agentEnv.OPENRIG_ACTIVITY_HOOK_TOKEN; // agy's shell tool inherits this environment
+  const subscription = args.includes("--subscription");
+  const pinnedModel = subscription ? env.OPENRIG_MODEL : argValue("--model");
+  if (subscription) {
+    if (args.includes("--key-file") || args.includes("--model")) {
+      console.error("openrig-agy-runner: --subscription uses the agy sign-in and seat model, remove --key-file and --model");
+      process.exit(2);
+    }
+    if (!/^gemini-\d+(?:[.-]\d+)*-(carbon|neon)-(none|low|medium|high|xhigh|max)$/.test(pinnedModel ?? "")) {
+      console.error("openrig-agy-runner: set the seat model to a full Carbon or Neon ID from agy models");
+      process.exit(2);
+    }
+    delete agentEnv.GEMINI_API_KEY;
+    delete agentEnv.GOOGLE_API_KEY;
+    delete agentEnv.GOOGLE_GENAI_USE_VERTEXAI;
+    // A provider override can route the same executable to a different billing account.
+    try {
+      const settings = JSON.parse(readFileSync(join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8"));
+      if (settings.modelProvider) {
+        console.error("openrig-agy-runner: --subscription requires an agy home without a modelProvider override");
+        process.exit(2);
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        console.error("openrig-agy-runner: couldn't verify the agy settings for --subscription");
+        process.exit(2);
+      }
+    }
+  }
   // API-key auth (docs: modelProvider "gemini" in agy's settings.json plus GEMINI_API_KEY in the environment): the key file
   // named by --key-file is read here and handed to agy's environment only; it is never printed, logged or put in argv.
   const keyFile = argValue("--key-file");
   if (keyFile) {
     try { agentEnv.GEMINI_API_KEY = readFileSync(keyFile, "utf8").trim(); } catch (error) { console.error(`openrig-agy-runner: the key file couldn't be read (${error.code ?? "error"}); not starting`); process.exit(2); }
   }
-  const pinnedModel = argValue("--model");
   const rigPath = argValue("--rig-path");
   if (rigPath) agentEnv.PATH = `${rigPath}:${env.PATH ?? ""}`; // so the agent can run `rig`
 
@@ -360,8 +386,7 @@ async function main() {
 
   // The answered path: OpenRig opens one ask to the default person (or the seat's override, `rig seat
   // set-permissions-to`), and the runner reads the answer back for this same live request. With no one to ask, OpenRig
-  // permits at once, and so does the runner when OpenRig can't answer. Only the seat's opt-in (`--deny`) refuses; a
-  // request OpenRig says isn't the current occupant's, or that a person said no to with no reject option, is cancelled.
+  // permits at once. The subscription preset refuses these automatic permits, including after an unanswered ask.
   const askOwner = async (requestId, toolCall, options) => {
     const turn = state.turn;
     const live = () => state.running && state.turn === turn && !state.cancelRequestedAt && !agentExited;
@@ -379,13 +404,15 @@ async function main() {
     const offered = (optionId) => options.some((option) => option.optionId === optionId);
     // No one can be asked: OpenRig's default is permit, with the agent's own allow option.
     if (submitted.body?.ok && submitted.body.state === "permitted" && offered(submitted.body.optionId)) {
+      if (subscription) return refuse("no person answered");
       say(`[permission] permitted: ${submitted.body.reason ?? "no one can be asked"} (${submitted.body.optionId})`);
       return { outcome: { outcome: "selected", optionId: submitted.body.optionId } };
     }
     // When OpenRig can't answer, nobody can be asked either, so the same default applies. allow_once is preferred, so
     // agy doesn't remember a permission nobody chose.
     const allow = options.find((option) => option.kind === "allow_once") ?? options.find((option) => option.kind === "allow_always");
-    const permit = (why) => {
+    const fallback = (why) => {
+      if (subscription) return refuse(why);
       if (!allow) return refuse(`${why}, and the agent offered no allow option`);
       state.holding = state.refused || state.waiting > 0; // another ask may still wait on a person
       say(`[permission] permitted: ${why} (${allow.optionId})`);
@@ -404,7 +431,7 @@ async function main() {
         say(`[permission] cancelled: OpenRig says this isn't the seat's current request (${submitted.body.code})`);
         return CANCELLED;
       }
-      return permit(submitted.status === 404 ? "this OpenRig has no answered path"
+      return fallback(submitted.status === 404 ? "this OpenRig has no answered path"
         : submitted.status === 0 ? "OpenRig couldn't be reached" : `OpenRig couldn't ask anyone (${submitted.body?.code ?? submitted.status})`);
     }
     state.holding = true; // OpenRig recorded the seat's permission prompt when it opened the ask
@@ -438,7 +465,7 @@ async function main() {
           done = true;
           const answer = read.body ?? {};
           // A person's option, or OpenRig's permit when they closed it without one.
-          if ((answer.state === "answered" || answer.state === "permitted") && offered(answer.optionId) && live()) {
+          if ((answer.state === "answered" || (!subscription && answer.state === "permitted")) && offered(answer.optionId) && live()) {
             state.asks.delete(ask);
             stopWaiting();
             say(`[permission] ${answer.state}: ${answer.optionId}`);
@@ -449,7 +476,7 @@ async function main() {
             // OpenRig stopped answering, or answered in a way the contract doesn't list: nobody can be asked. The ask stays
             // tracked, so the turn's end still withdraws it.
             stopWaiting();
-            resolve(permit(read.status === 0 ? "OpenRig couldn't be reached" : `OpenRig couldn't answer (${answer.code ?? read.status})`));
+            resolve(fallback(read.status === 0 ? "OpenRig couldn't be reached" : `OpenRig couldn't answer (${answer.code ?? read.status})`));
             if (!state.refused) resolved(); // permitted, not refused for want of an allow option
           } else {
             state.asks.delete(ask);
@@ -597,7 +624,10 @@ async function main() {
   // agy's default model on API-key auth is Gemini 3.1 Pro (Low), not Neon: pin it with session/set_model, then report what we set.
   if (pinnedModel) {
     try { await peer.request("session/set_model", { sessionId: state.sessionId, modelId: pinnedModel }); state.model = pinnedModel; }
-    catch (error) { say(`[openrig-agy] couldn't pin model ${pinnedModel} (${error.message}); agy's own default stays`); }
+    catch (error) {
+      if (subscription) return fatal(`agy couldn't pin model ${pinnedModel} (${error.message})`, 2);
+      say(`[openrig-agy] couldn't pin model ${pinnedModel} (${error.message}); agy's own default stays`);
+    }
   }
   writeLaunchRecord({ nativeRef: state.sessionId, producer });
   say(`[openrig-agy] ready · ${producer} · conversation ${state.sessionId}${state.model ? ` · model ${state.model}` : ""}`);

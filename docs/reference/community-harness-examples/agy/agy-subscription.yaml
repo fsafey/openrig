@@ -1,0 +1,23 @@
+# Install this and openrig-agy-runner.mjs under $OPENRIG_HOME/community-harnesses.
+# Replace all paths. --agy-home is the HOME of the existing signed-in agy user.
+# Run agy models there and set each seat's model to a full ID, including effort.
+format: 1
+name: agy-subscription
+command: /path/to/node /path/to/openrig-agy-runner.mjs --subscription --agy-home /path/to/signed-in-home --agy /path/to/agy --rig-path /path/to/folder-with-rig
+maintainer: Your name or team
+runner: true
+launch_result: true
+first_input: true
+resume: true
+passes_model: true
+model_catalog:
+  runtime_version: "1.5.31"
+  models:
+    - id: gemini-4-carbon-high
+    - id: gemini-4-neon-xhigh
+limits:
+  - "uses the existing agy sign-in and shares that user's settings and conversation store"
+  - "catalog from agy models on one account, check these IDs on the seat's account"
+  - "requires a full Carbon or Neon model ID at launch and on session/resume"
+  - "permission requests require a person's explicit answer through OpenRig"
+  - "one prompt at a time, /abort or Ctrl-C to cancel"
