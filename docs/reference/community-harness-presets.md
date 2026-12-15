@@ -375,16 +375,58 @@ Copy both and maintain them as your own.
 
 ## An example: agy
 
-[`community-harness-examples/agy/`](community-harness-examples/agy/) has two presets for the Antigravity CLI (`agy`).
-Neither is a Google-supported integration.
-- **`agy.yaml` is the default:** a runner over `agy acp`, on Gemini API-key auth.
-- **`agy-plain.yaml` is the fallback:** agy's own terminal UI, read from the screen.
-- **Both use the same key handling:** `"modelProvider": "gemini"` in the seat's agy home, and a key file read into agy's
+[`community-harness-examples/agy/`](community-harness-examples/agy/) has three community presets for the Antigravity CLI (`agy`).
+
+- **`agy-subscription.yaml`** uses the existing agy sign-in for Carbon and Neon over `agy acp`.
+- **`agy.yaml`** runs `agy acp` with a Gemini API key.
+- **`agy-plain.yaml`** runs agy's own terminal UI and reads the screen.
+- For API-key use, the latter two examples set `"modelProvider": "gemini"` in the seat's agy home and read a key file into agy's
   environment. Google's [Authenticate page](https://antigravity.google/docs/install/) ("Using a Gemini API key") says the
   key variable alone has no effect, and that agy won't start with that setting and no key.
-- **Choose data sharing yourself, for either preset.** In both checks, a fresh agy home's first start of agy's own terminal
+- **Choose data sharing yourself before running any preset.** In both checks, a fresh agy home's first start of agy's own terminal
   UI showed a "Terms & Data Use" screen with data sharing already checked. The choice isn't in `settings.json`, so start
   agy once in the seat's agy home and make it before the seat uses that home.
+
+### Carbon and Neon with an existing agy sign-in
+
+1. As the account that runs the seat, check `agy models`. The IDs below were listed by agy 1.5.31 and use the
+   [agent-worker](https://github.com/fsafey/agent-skills/blob/3e00f0e5702a098141b64ed7751299593965ca37/agentic/agent-worker/references/profiles.md#antigravity-model-selection)
+   effort defaults. The catalog in this preset is a snapshot. Check it against the signed-in account when upgrading.
+2. Copy [agy-subscription.yaml](community-harness-examples/agy/agy-subscription.yaml) and
+   [openrig-agy-runner.mjs](community-harness-examples/agy/openrig-agy-runner.mjs) to
+   `$OPENRIG_HOME/community-harnesses/`. Edit the command to use absolute paths for Node 22+, the copied runner,
+   the signed-in user's home directory, agy and the folder containing `rig`. Quote paths with spaces.
+   Keep `--subscription` and verify that `rig community-harness list` shows `agy-subscription`.
+3. Set the runtime and model on a member in `rig.yaml`. This example uses the
+   [foundation team](foundation/team/rig.yaml) agent and profiles. Choose either member or add both to a pod.
+
+```yaml
+members:
+  - id: carbon
+    agent_ref: local:agents/foundation
+    profile: writer
+    runtime: agy-subscription
+    model: gemini-4-carbon-high
+    cwd: "."
+  - id: neon
+    agent_ref: local:agents/foundation
+    profile: reviewer
+    runtime: agy-subscription
+    model: gemini-4-neon-xhigh
+    cwd: "."
+```
+
+The seats share the signed-in account's settings, quota and conversation store. Each seat has its own conversation ID.
+Keep authentication in place. The runner removes inherited Google and Gemini API key variables and refuses a
+`modelProvider` override in `.gemini/antigravity-cli/settings.json`. It does not edit that file.
+
+The runner calls `session/set_model` with the full seat model ID on launch and resume. It stops before the first
+prompt if the ID is missing or agy refuses it. Confirm the reported model and conversation in `rig capture`.
+An accepted model request is runner evidence. Provider-side routing is outside OpenRig's view.
+
+For tool requests sent through ACP, the subscription runner requires a person's explicit answer through OpenRig.
+If nobody answers or OpenRig permits automatically, the runner cancels the request. A refusal leaves the seat
+needing input until the next prompt. Permissions already granted in the signed-in agy profile still apply.
 
 ### The runner: `agy.yaml` and `openrig-agy-runner.mjs`
 
@@ -571,8 +613,9 @@ OpenRig keeps three things apart:
 Passing a model never makes OpenRig pick a default, substitute another model, or retry with one. A model the harness
 refuses is the harness's own error.
 
-The examples apply the request for a new session only; on a resume, the example launcher doesn't apply it, and which
-model a resumed session runs stays unknown unless the harness's own evidence says otherwise:
+How the examples apply a seat model depends on the launcher.
+
+- **agy-subscription** applies the full ID, including effort, for both new and resumed conversations.
 - **Cursor:** `--model "$OPENRIG_MODEL"` for a new chat. What a resumed chat runs hasn't been checked: the launcher leaving
   out `--model` doesn't show that it keeps its earlier model.
 - **Hermes:** Hermes takes its model only from the seat's `config.yaml`, so for a new session the launcher writes

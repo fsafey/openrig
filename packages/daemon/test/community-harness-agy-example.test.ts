@@ -35,9 +35,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   switch (message.method) {
     case "initialize": return reply({ protocolVersion: 1, agentCapabilities: JSON.parse(process.env.FAKE_CAPS ?? "{}"), agentInfo: { name: "agy" } });
     case "session/new": session = "sess-new-1"; return reply({ sessionId: session, models: { currentModelId: "gemini-3.1-pro-low" } });
-    case "session/set_model": return reply({});
+    case "session/set_model": return process.env.FAKE_REJECT_PIN ? fail(-32602, "Unavailable model") : reply({});
     // agy 1.5.13: session/resume of an unknown id fails; session/load of one succeeds silently.
-    case "session/resume": return fail(-32603, "Failed to read session");
+    case "session/resume":
+      if (message.params.sessionId !== "sess-resumed") return fail(-32603, "Failed to read session");
+      session = message.params.sessionId; return reply({});
     case "session/load": session = message.params.sessionId; return reply({});
     case "session/list": return reply({ sessions: [] });
     case "session/cancel": if (held) { held(); held = null; } return;
@@ -62,7 +64,7 @@ interface Hook { body: Record<string, unknown> }
 const cleanups: Array<() => void | Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fakeOpenRig(mode: "permit" | "deny" = "permit") {
+async function fakeOpenRig(mode: "permit" | "deny" | "answer" | "dismiss" = "permit") {
   const hooks: Hook[] = [];
   const submits: Array<Record<string, unknown>> = [];
   const server: Server = createServer((req, res) => {
@@ -74,8 +76,12 @@ async function fakeOpenRig(mode: "permit" | "deny" = "permit") {
       if (req.method === "POST" && req.url === "/api/activity/hooks") { hooks.push({ body }); return json(200, { ok: true }); }
       if (req.method === "POST" && req.url === "/api/activity/permission-requests") {
         submits.push(body);
+        if (mode === "answer" || mode === "dismiss") return json(200, { ok: true, askId: "ask-1" });
         if (mode === "deny") return json(409, { ok: false, code: "denied_by_seat", error: "This seat's operator chose to refuse its runner's permission requests." });
         return json(200, { ok: true, state: "permitted", optionId: "allow", reason: "no one can be asked: no person is registered" });
+      }
+      if (req.method === "GET" && req.url?.startsWith("/api/activity/permission-requests/ask-1?")) {
+        return json(200, { state: mode === "answer" ? "answered" : "permitted", optionId: "allow" });
       }
       json(404, { error: "not found" });
     });
@@ -85,20 +91,25 @@ async function fakeOpenRig(mode: "permit" | "deny" = "permit") {
   return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, hooks, submits };
 }
 
-function start(openrig: { url: string }, opts: { args?: string[]; env?: Record<string, string> } = {}) {
+function start(openrig: { url: string }, opts: { args?: string[]; env?: Record<string, string>; subscription?: boolean; settings?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agy-example-"));
   const fake = join(dir, "fake-agy.mjs");
   writeFileSync(fake, FAKE_AGY);
   chmodSync(fake, 0o755);
   const agyHome = join(dir, "agy-home");
   mkdirSync(agyHome);
+  if (opts.settings) {
+    const settingsDir = join(agyHome, ".gemini", "antigravity-cli");
+    mkdirSync(settingsDir, { recursive: true });
+    writeFileSync(join(settingsDir, "settings.json"), opts.settings);
+  }
   const keyFile = join(dir, "gemini-api-key");
   writeFileSync(keyFile, `${KEY}\n`, { mode: 0o600 });
   const logFile = join(dir, "agy.log");
   const launchResult = join(dir, "launch", "result.json");
   mkdirSync(join(dir, "launch"));
-  const args = opts.args ?? ["--agy-home", agyHome, "--agy", fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
-  const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", env: {
+  const args = opts.args ?? ["--agy-home", agyHome, "--agy", fake, ...(opts.subscription ? [] : ["--key-file", keyFile, "--model", "gemini-4-neon-high"])];
+  const child: ChildProcess = spawn(process.execPath, [RUNNER, ...(opts.subscription ? ["--subscription"] : []), ...args], { cwd: dir, stdio: "pipe", env: {
     PATH: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
     OPENRIG_SESSION_NAME: deriveCanonicalSessionName("dev", "agy", "test-rig"), OPENRIG_NODE_ID: "node-1", OPENRIG_OCCUPANT_GENERATION: "gen-1", OPENRIG_RUNTIME: "agy",
@@ -224,6 +235,66 @@ describe("the documented agy example runner", () => {
     expect(requests(log, "session/resume")).toHaveLength(1);
     expect(requests(log, "session/load")).toHaveLength(0);
     expect(requests(log, "session/new")).toHaveLength(0);
+  });
+});
+
+describe("the signed-in agy preset", () => {
+  const env = { OPENRIG_RUNTIME: "agy-subscription", OPENRIG_MODEL: "gemini-4-neon-xhigh", OPENRIG_RUN_ID: "run-1" };
+
+  it("offers the Carbon and Neon seat models and passes the declared ID to the runner", () => {
+    const loaded = loadCommunityHarnessPreset("agy-subscription", EXAMPLE);
+    expect(loaded).toMatchObject({ ok: true, preset: {
+      runner: true, launchResult: true, firstInput: true, resume: true, passesModel: true,
+      modelCatalog: { models: [{ id: "gemini-4-carbon-high" }, { id: "gemini-4-neon-xhigh" }] },
+    } });
+    if (!loaded.ok) return;
+    expect(loaded.preset.command).toContain("--subscription");
+    expect(loaded.preset.command).not.toMatch(/--key-file|--model|--dangerously-skip-permissions/);
+  });
+
+  it.each([
+    { model: "gemini-4-neon-xhigh", ref: "sess-new-1", resume: false },
+    { model: "gemini-4-carbon-high", ref: "sess-resumed", resume: true },
+  ])("pins $model before declaring the conversation ready", async ({ model, ref, resume }) => {
+    const openrig = await fakeOpenRig();
+    const seat = start(openrig, { subscription: true, settings: "{}", env: {
+      ...env, OPENRIG_MODEL: model, GEMINI_API_KEY: KEY,
+      ...(resume ? { OPENRIG_RESUME_REF: ref, FAKE_CAPS: JSON.stringify({ sessionCapabilities: { resume: {} } }) } : {}),
+    } });
+    expect(await waitFor(seat.launch, "launch record")).toMatchObject({ harness: "agy-subscription", nativeRef: ref });
+    const log = seat.log();
+    expect(log[0]).toEqual({ start: { argv: ["acp"], HOME: seat.agyHome, GEMINI_API_KEY: null, token: false } });
+    expect(log.slice(1).map((entry) => entry.method)).toEqual(["initialize", resume ? "session/resume" : "session/new", "session/set_model"]);
+    expect(requests(log, "session/set_model")[0]?.params).toEqual({ sessionId: ref, modelId: model });
+    const observed = await waitFor(() => openrig.hooks.find((hook) => hook.body.observations), "model observation");
+    expect(observed.body).toMatchObject({ observations: { model: { id: model } } });
+  });
+
+  it.each([
+    { args: ["--key-file", "/nonexistent/key"], env, settings: "", reason: "remove --key-file" },
+    { args: undefined, env: { ...env, OPENRIG_MODEL: "" }, settings: "", reason: "full Carbon or Neon ID" },
+    { args: undefined, env, settings: '{"modelProvider":"gemini"}', reason: "modelProvider override" },
+  ])("stops before launching agy on invalid configuration ($reason)", async ({ args, env, settings, reason }) => {
+    const seat = start(await fakeOpenRig(), { subscription: true, env, settings, ...(args ? { args } : {}) });
+    expect(await seat.exited).toBe(2);
+    expect(seat.out()).toContain(reason);
+    expect(seat.log()).toEqual([]);
+  });
+
+  it("never starts a turn on a default model after a rejected pin", async () => {
+    const seat = start(await fakeOpenRig(), { subscription: true, env: { ...env, FAKE_REJECT_PIN: "yes" } });
+    expect(await seat.exited).toBe(2);
+    expect(seat.out()).toContain("Unavailable model");
+    expect(seat.launch()).toBeUndefined();
+    expect(requests(seat.log(), "session/prompt")).toHaveLength(0);
+  });
+
+  it.each(["permit", "dismiss", "answer"] as const)("requires an explicit human decision for permission requests (%s)", async (mode) => {
+    const seat = start(await fakeOpenRig(mode), { subscription: true, env });
+    await waitFor(seat.launch, "launch record");
+    seat.type("BACKGROUND");
+    const answer = await waitFor(() => seat.log().find((entry) => entry.id === "perm-late" && entry.method === undefined), "permission response");
+    expect(answer.result).toEqual({ outcome: mode === "answer" ? { outcome: "selected", optionId: "allow" } : { outcome: "cancelled" } });
   });
 });
 
