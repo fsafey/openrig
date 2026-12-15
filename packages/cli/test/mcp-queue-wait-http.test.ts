@@ -875,7 +875,8 @@ describe("bounded rig_queue_show over HTTP", () => {
     const deliveryId = await lateQuestion(answeredId);
     await lateQuestion(timedOutId);
     const subscriptions = bus.subscriberCount;
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    // Keep short HTTP transport timers moving while awaiting real loopback I/O between clock jumps.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
     try {
       let received = false;
       const waiting = show(answeredId, 55).then(result => { received = true; return result; });
