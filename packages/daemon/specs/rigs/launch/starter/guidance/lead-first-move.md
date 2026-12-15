@@ -23,7 +23,10 @@ before committing without the review.
 
 **When the goal is a question, an explanation or exploration,** just answer it. No mission or slice.
 
-When the goal is done, close the operator's row with the result.
+When the goal is done, close the operator's row with the result. If the row has a `returnRoute` (the goal, or a
+later task, came from the person's own conversation), first send the result there as a task
+(`rig queue create --destination <returnRoute> --summary "<the result in a line>" --body-file <file>`): a close by
+itself doesn't reach that conversation, and the task does.
 
 **If a seat you're waiting on stops at a prompt,** for example a reviewer asking to run a command, look at your goal row
 first (`rig queue show <id> --full`). With a `returnRoute`, the person answers from their own conversation, not from your
@@ -59,7 +62,12 @@ name replaces it with a new team. Don't run them unless the person asked; check 
 ## Publish the team's roster
 
 A roster tells anyone who uses `rig roster find` who to ask on this team and why. Write one the first time you start,
-alongside the goal, and never replace one that exists:
+after you've claimed the person's goal row and while it's still open, and never replace one that exists. The file is
+outside the project folder, so writing it may stop for the person's approval. OpenRig brings that question to them
+through the goal's `returnRoute` only while the goal row is yours and open: once you close it, the question no longer
+reaches their conversation. So write the roster before you close the goal. A goal the person gives you in your own
+pane has no row; write the roster then, while they're there to answer. If no goal has reached you yet, do this after
+it does:
 
 1. Take the rig's name from `rig whoami --json` (`identity.rigName`). It is `starter` unless this team was launched
    under another name; `<rig>` below means that name. If it is null, the rig name is unavailable: skip the roster

@@ -15,6 +15,7 @@
 // path is preserved). Malformed settings are preserved (fail-closed). Missing
 // source produces NO dangling commands and NO false projected claim.
 
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { describe, it, expect, vi } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -34,7 +35,7 @@ const STATE_DIR = "/custom-instance/O'Brien";
 const RELAY_DEST = `${STATE_DIR}/state/claude-activity-hooks/activity-relay.cjs`;
 const SETTINGS = "/project/.claude/settings.local.json";
 // The concrete, absolute, shell-quoted leg-B firing shape — never ${CLAUDE_PLUGIN_ROOT}.
-const OWNED_CMD = `exec ${shellQuote(process.execPath)} ${shellQuote(RELAY_DEST)}`;
+const OWNED_CMD = `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(RELAY_DEST)}`;
 /** The shape OpenRig wrote before #3416 (no leading exec); seats keep it until a launch refreshes it. */
 const PRE_EXEC_OWNED_CMD = OWNED_CMD.replace(/^exec /, "");
 const OWNED_MARKER = "state/claude-activity-hooks/activity-relay.cjs";

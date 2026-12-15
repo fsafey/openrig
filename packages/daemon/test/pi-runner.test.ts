@@ -82,6 +82,83 @@ describe("inOrder", () => {
   });
 });
 
+it.each([null, { turnResultRefusal: { status: 409, code: "turn_result_unattributed" } }])(
+  "makes progress after a lost reply or a coded refusal (%j)", async (firstReply) => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily !== "turn_result") return { ok: true };
+    reports.push(payload);
+    return reports.length === 1 ? firstReply : { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  const endTurn = (stopReason: string) => {
+    core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason }] }));
+  };
+  endTurn("error");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  f.io.now = () => "2026-07-06T10:01:00Z";
+  endTurn("stop");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const original = expect.objectContaining({ sequence: 1, turnMarker: "error", occurredAt: "2026-07-06T10:00:00Z" });
+  expect(reports).toEqual([original, ...(firstReply === null ? [original] : []), expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
+});
+
+it("posts the ending assistant message's entry id, resolved from the saved entries after the turn", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily === "turn_result") reports.push(payload);
+    return { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+  // Pi's RPC message_end carries no entry id and is forwarded before the message is saved: the live
+  //  report can only name the entry the get_entries refresh after agent_end returns.
+  core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([]);
+  const refresh = f.rpc.find(cmd => cmd.type === "get_entries") as { id: string };
+  expect(refresh).toBeTruthy();
+  core.handlePiLine(JSON.stringify({ type: "response", id: refresh.id, data: { entries: [
+    { type: "message", id: "older-entry", message: { role: "assistant", timestamp: "2026-07-06T09:59:50.000Z" } },
+    { type: "message", id: "entry-77", message: { role: "assistant", timestamp: "2026-07-06T09:59:58.000Z" } },
+  ] } }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([expect.objectContaining({ turnMarker: "error", turnEntryId: "entry-77" })]);
+});
+
+it("attaches no entry id when no saved entry matches the ending message, never an older turn's", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily === "turn_result") reports.push(payload);
+    return { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+  core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const refresh = f.rpc.find(cmd => cmd.type === "get_entries") as { id: string };
+  // The reply holds only an older turn's assistant entry: the exact message-timestamp match rejects it.
+  core.handlePiLine(JSON.stringify({ type: "response", id: refresh.id, data: { entries: [
+    { type: "message", id: "older-entry", message: { role: "assistant", timestamp: "2026-07-06T09:59:50.000Z" } },
+  ] } }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([]);
+  // The hold is bounded: once the wait for a naming reply is past, the report posts with no id at all.
+  f.io.now = () => "2026-07-06T10:00:11Z";
+  core.heartbeat();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([expect.objectContaining({ turnMarker: "error" })]);
+  expect(reports[0]).not.toHaveProperty("turnEntryId");
+});
+
 describe("Pi extension UI requests", () => {
   it.each(["confirm", "select", "input", "editor"])("shows a %s request, cancels it and retains attention until the next turn", method => {
     const f = readyCore();
@@ -912,7 +989,7 @@ describe.each(["pi", "omp"] as const)("%s terminal diagnostic fallbacks", runtim
     expect(mapPiEvent({ ...event, message: { ...event.message, stopReason: "stop" } }, runtime).errorNotice)
       .toBeUndefined();
     expect(mapPiEvent({ ...event, type: "turn_end" }, runtime).errorNotice)
-      .toBe(runtime === "omp" ? notice("message detail") : undefined);
+      .toBe(notice("message detail"));
   });
 
   it("cleans and bounds the selected fallback just like the primary detail", () => {
@@ -995,6 +1072,14 @@ describe("RunnerCore terminal assistant failures", () => {
     core.handlePiLine(JSON.stringify(failure("connection ended", [{ type: "text", text: "Partial answer" }])));
     expect(appends).toEqual(["Partial answer"]);
     expect(lines.slice(-2)).toEqual(["", "[pi-runner] ERROR connection ended"]);
+  });
+
+  it("reports a zero-token Pi failure when only turn_end carries its stop reason", () => {
+    const { core, lines } = readyCore();
+    core.handlePiLine(JSON.stringify({ type: "turn_start" }));
+    core.handlePiLine(JSON.stringify({ ...failure("connection refused", []), type: "turn_end" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(errors(lines)).toEqual(["[pi-runner] ERROR connection refused"]);
   });
 
   it.each([undefined, null, {}, 7, "", " \n\t "])("uses a useful fallback for invalid error detail %j", (detail) => {
@@ -1184,15 +1269,14 @@ describe("--thinking in the runner command and the pi child argv", () => {
   const cmdBase = { runnerEntryPath: "/r.js", sessionName: SESSION, stateRoot: "/sr", cwd: "/work", trust: "approve" as const, launchId: "L1" };
   const childBase = { sessionsDir: "/sd", sessionName: SESSION, trust: "approve" as const };
 
-  it("runner command carries --thinking after --model, only when non-blank, never for omp", () => {
+  it("runner command carries --thinking after --model, only when non-blank for Pi and OMP", () => {
     const cmd = buildPiRunnerCommand({ ...cmdBase, runtime: "pi", model: "zai/glm", thinking: " high " });
     expect(cmd).toContain("--model 'zai/glm' --thinking 'high'");
     expect(cmd.indexOf("--thinking")).toBeGreaterThan(cmd.indexOf("--launch-id"));
     for (const thinking of [undefined, "", "  "]) {
       expect(buildPiRunnerCommand({ ...cmdBase, runtime: "pi", thinking })).toBe(buildPiRunnerCommand({ ...cmdBase, runtime: "pi" }));
     }
-    expect(buildPiRunnerCommand({ ...cmdBase, runtime: "omp", thinking: "high" })).toBe(buildPiRunnerCommand({ ...cmdBase, runtime: "omp" }));
-    expect(buildPiRunnerCommand({ ...cmdBase, runtime: "omp", thinking: "high" })).not.toContain("--thinking");
+    expect(buildPiRunnerCommand({ ...cmdBase, runtime: "omp" })).not.toContain("--thinking");
   });
 
   it("only a value of set-effort's shape is sent: Pi's levels and unknown words go through, flag-shaped and spaced values are left out", () => {
@@ -1214,18 +1298,18 @@ describe("--thinking in the runner command and the pi child argv", () => {
     expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 4)).toEqual(["--model", "openrouter/x:high", "--thinking", "low"]);
   });
 
-  it("child argv: --thinking present with a value, absent when blank, never for omp", () => {
+  it("child argv: --thinking present with a value, absent when blank for Pi and OMP", () => {
     expect(buildPiChildArgs({ ...childBase, thinking: "xhigh" })).toEqual(expect.arrayContaining(["--thinking", "xhigh"]));
     for (const thinking of [undefined, "", " "]) {
       expect(buildPiChildArgs({ ...childBase, thinking })).not.toContain("--thinking");
     }
-    expect(buildPiChildArgs({ ...childBase, runtime: "omp", thinking: "high" })).toEqual(buildPiChildArgs({ ...childBase, runtime: "omp" }));
+    expect(buildPiChildArgs({ ...childBase, runtime: "omp" })).not.toContain("--thinking");
   });
 
-  it("parseRunnerArgs round-trips the command's --thinking into the child argv", () => {
-    const cmd = buildPiRunnerCommand({ ...cmdBase, runtime: "pi", thinking: "medium" });
+  it.each(["pi", "omp"] as const)("round-trips the %s runner command's --thinking into the child argv", runtime => {
+    const cmd = buildPiRunnerCommand({ ...cmdBase, runtime, thinking: "medium" });
     const parsed = parseRunnerArgs(cmd.split(" ").slice(2).map((w) => w.replace(/^'|'$/g, "")));
-    expect(buildPiChildArgs({ ...childBase, thinking: parsed.thinking })).toEqual(expect.arrayContaining(["--thinking", "medium"]));
+    expect(buildPiChildArgs({ ...childBase, runtime: parsed.runtime, thinking: parsed.thinking })).toEqual(expect.arrayContaining(["--thinking", "medium"]));
   });
 
   it("parseRunnerArgs round-trips the command's --command and custom runtime", () => {

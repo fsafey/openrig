@@ -4,16 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const skillRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const restoreScript = path.join(skillRoot, "scripts", "restore-from-jsonl.mjs");
-// P6(C) injectable output-root: the packet base defaults to the shared
-// /tmp/claude-compaction-restore (production), but becomes per-run isolated when the
-// hermetic env-var OPENRIG_COMPACTION_OUT_ROOT is set — so concurrent writers with the
-// same injected clock + sessionId no longer collide on the same `${sessionId}-${stamp}`
-// dir. Mirrors the injectable-clock seam (OPENRIG_TEST_CLOCK_NOW). Empty/absent = /tmp.
-const outRoot = process.env.OPENRIG_COMPACTION_OUT_ROOT || "/tmp/claude-compaction-restore";
+// P6(C) injectable output-root: restore-from-jsonl.mjs decides where the packet goes (OPENRIG_COMPACTION_OUT_ROOT, then
+// the folder the seat's launch grants it reads in, then beside its restore maps in its launch project, then the OpenRig
+// home's folder), so this hook passes no --out. The hermetic env-var OPENRIG_COMPACTION_OUT_ROOT makes it per-run
+// isolated, so concurrent writers with the same injected clock + sessionId don't collide on the same
+// `${sessionId}-${stamp}` dir. Mirrors the injectable-clock seam (OPENRIG_TEST_CLOCK_NOW).
 // The packet is built by a detached copy of this hook (--finish), so a large transcript can take as long as it needs. The
 // hook waits for it for 25 s by default, inside its own 30 s timeout (hooks/claude.json): a packet ready by then is
 // reported as before; otherwise the hook says the packet is still being built, and the finisher writes the pending
@@ -21,6 +21,9 @@ const outRoot = process.env.OPENRIG_COMPACTION_OUT_ROOT || "/tmp/claude-compacti
 // wait (tests shorten it); it isn't capped at the default.
 const timeoutOverride = Number(process.env.OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS);
 const restoreTimeoutMs = Number.isInteger(timeoutOverride) && timeoutOverride > 0 ? timeoutOverride : 25_000;
+// A transcript larger than this gets a packet from its last TAIL_BYTES only, so it's made inside the budget (a 2.95 GB
+// transcript took 69 s whole). A smaller one gets the whole-session packet, unchanged.
+const TAIL_BYTES = 256 * 1024 * 1024;
 const defaultRestoreInstruction =
   "Read the claude-compaction-restore skill and follow its \"If You Just Compacted\" protocol.";
 
@@ -259,8 +262,13 @@ function runsForThisSeatsProject(env = process.env) {
 // A Claude started elsewhere inside this seat is not the seat: no packet, no marker.
 if (!runsForThisSeatsProject()) process.exit(0);
 
+/** A POSIX shell word: single-quoted, with each embedded ' written as '\''. */
+function shellWord(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function restoreText(outputDir) {
-  return `Pre-compaction restore seed packet prepared at ${outputDir}. This hook output is informational. After compaction, OpenRig may send a later normal user message asking you to restore from this packet; treat that later normal user message as the action request. The restore protocol is: load/read the claude-compaction-restore skill, run "node ~/.claude/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs --out /tmp/claude-compaction-restore --json" yourself when needed, read the generated restore-instructions.md, read the generated touched-files.md, identify remembered important files, read those files in full, read root/as-built/codemap docs before real work, then reply with "restored from packet at <path>; resumed at step <X>" with the files you read in full. If any step fails, report the failure explicitly.`;
+  return `Pre-compaction restore seed packet prepared at ${outputDir}. This hook output is informational. After compaction, OpenRig may send a later normal user message asking you to restore from this packet; treat that later normal user message as the action request. The restore protocol is the claude-compaction-restore skill's "If You Just Compacted": load/read the skill, then read your restore map and its ranked reading list. This packet is a lookup: use its restore-instructions.md and touched-files.md to find what the map doesn't cover, and follow restore-instructions.md's own sequence only when you have no map. Run "node ${shellWord(restoreScript)} --json" yourself when needed (it writes under ${path.dirname(outputDir)}). Then reply with "restored from packet at <path>; resumed at step <X>" with the files you read in full. If any step fails, report the failure explicitly.`;
 }
 
 function failureText(reason) {
@@ -326,7 +334,8 @@ function runFinisher(jobPath) {
       const markerPath = pendingMarkerPath(job.input);
       const published = isCurrentJob(job.input, job.jobId);
       if (published) writeJsonAtomic(markerPath, marker);
-      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker };
+      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker,
+        transcriptPath: parsed.jsonlPath || null, untilByte: parsed.untilByte ?? untilByteOf(job.args) };
     } catch (error) {
       outcome = { ok: false, reason: error.message };
     }
@@ -335,6 +344,26 @@ function runFinisher(jobPath) {
   }
   writeJsonAtomic(job.resultPath, { jobId: job.jobId, ...outcome, endedAt: nowIso() });
   fs.rmSync(jobPath, { force: true });
+  recordKeepReason(job.input, job.jobId, outcome);
+}
+
+// The byte limit this build handed the writer (--until-byte), when it read a transcript at all.
+function untilByteOf(args) {
+  const at = Array.isArray(args) ? args.indexOf("--until-byte") : -1;
+  const value = at >= 0 ? Number(args[at + 1]) : NaN;
+  return Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+// A published packet gets its durable keep reason as soon as its result is on disk, so the opt-in packet limit never sees a
+// finished packet without one. The shared module is the one the bridge and the daemon load; if it can't load or write, the
+// packet simply has no keep reason and is never selected for removal. The restore itself never depends on this step.
+function recordKeepReason(input, jobId, outcome) {
+  if (!outcome.ok || !outcome.published) return;
+  try {
+    const retention = createRequire(import.meta.url)("../../../hooks/scripts/packet-retention.cjs");
+    retention.recordKeep({ home: getOpenRigHome(), session: sessionKey(input), jobId, now: nowIso(),
+      transcriptPath: outcome.transcriptPath, untilByte: outcome.untilByte });
+  } catch { /* retention is optional: a restore never waits on or fails because of it */ }
 }
 
 if (process.argv[2] === "--finish") {
@@ -356,12 +385,13 @@ try {
   const { jobPath, resultPath, reportPath } = packetJobPaths(input, jobId);
   writeExpectedSentinel(input, { jobId, resultPath, reportPath }); // R5: sentinel FIRST, before the packet + marker (catches hook-died-partway)
   supersedeEarlierMarker(input);
-  const args = [restoreScript, "--out", outRoot, "--json"];
+  const args = [restoreScript, "--json"];
   if (input.cwd) args.push("--cwd", input.cwd);
   if (input.transcript_path && input.transcript_path.endsWith(".jsonl") && fs.existsSync(input.transcript_path)) {
     // The transcript as it stands now: compaction appends to it once this hook returns, and the packet is of what came
     // before.
     args.push("--until-byte", String(fs.statSync(input.transcript_path).size), input.transcript_path);
+    if (fs.statSync(input.transcript_path).size > TAIL_BYTES) args.push("--tail-bytes", String(TAIL_BYTES));
   }
 
   const customMessage = readClaudeCompactionMessage();
