@@ -1683,7 +1683,12 @@ function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   const wrapped = footer.slice(1, footer.length - hints);
   const chosenStatusLine = hints === 1 && wrapped.length === 0 && CODEX_CHOSEN_STATUS_LINE.test(footer[0]!)
     && !CODEX_HINT_ROW.test(footer[0]!) && !numbered.test(footer[0]!.trimStart());
-  if (last < 0 || hints > 1 || wrapped.length > CODEX_STATUS_LINE_WRAPPED_ROWS || (wrapped.length > 0 && hints !== 1)
+  // The selected /exit completion replaces the hint on 0.174. Only the exact menu,
+  // command and matching borders may stand in for that hint on a wrapped footer.
+  const exitCompletion = hints === 0 && lines[footerStart - 4] === "› /exit  exit Codex"
+    && lines[footerStart - 2] === "› /exit" && CODEX_BOX_RULE.test(lines[footerStart - 1] ?? "")
+    && lines[footerStart - 3] === lines[footerStart - 1];
+  if (last < 0 || hints > 1 || wrapped.length > CODEX_STATUS_LINE_WRAPPED_ROWS || (wrapped.length > 0 && hints !== 1 && !exitCompletion)
     || !wrapped.every((row) => CODEX_STATUS_CONTINUATION_ROW.test(row) && !numbered.test(row.trimStart()))
     || !(codexStatusLine(footer[0]!, allowNativePath) || chosenStatusLine)) return -1;
   const separator = footerStart - 1;
@@ -4697,6 +4702,7 @@ export class SessionTransport {
     if (promptSubmit) {
       try {
         submission = await this.confirmTypedSubmission({ sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text, pastedAt, watch: promptSubmit,
+          waitForReport: !!opts?.verify && !inputBoxRuntime,
           ...(opts?.expectedActivity === undefined ? { enter: guardedEnter } : {}) });
       } catch (error) {
         submission = { state: "unconfirmed", retries: 0, staged: false, reason: `OpenRig couldn't observe it (${error instanceof Error ? error.message : String(error)})` };
@@ -4778,7 +4784,7 @@ export class SessionTransport {
    *  whose hooks don't report, is confirmed from its input box. Without a report, the input box is looked at: an empty box waits for the report (a paste drawn late, its Enter lost, #4096), and OpenRig's own text
    *  still there gets the guarded Enter again, at most STARTUP_SUBMIT_RETRIES times. Nothing is ever typed again. */
   private async confirmTypedSubmission(input: { sessionName: string; readTarget: string; runtime: "claude-code" | "codex"; text: string;
-    pastedAt: number; watch: PromptSubmitWatch; enter?: GuardedEnter }): Promise<TypedSubmission> {
+    pastedAt: number; watch: PromptSubmitWatch; waitForReport?: boolean; enter?: GuardedEnter }): Promise<TypedSubmission> {
     const { sessionName, readTarget, runtime, text, pastedAt, watch } = input;
     const harness = runtime === "codex" ? "Codex" : "Claude";
     const result = (r: TypedSubmission): TypedSubmission => ({ ...r, harness });
@@ -4804,7 +4810,19 @@ export class SessionTransport {
     for (;;) {
       let seen = await look();
       if (runtime === "codex" && !ownStillThere(seen)) {
-        if (seen === "clear") return { state: watch.submitted ? "reported" : "clear", retries };
+        if (seen === "clear") {
+          // A resumed occupant's first submit hook can arrive after the 200 ms box read.
+          // On verified sends allow a bounded wait, then confirm the box is still clear.
+          // A late report alone never authorizes another Enter.
+          if (watch.submitted) return { state: "reported", retries };
+          if (input.waitForReport && await watch.wait(SUBMIT_REPORT_FIRST_LOOK_MS)) {
+            const latest = await look();
+            if (latest === "clear") return { state: "reported", retries };
+            return result({ state: "unconfirmed", retries, staged: ownStillThere(latest),
+              reason: again("its input box no longer read clear when its submission report arrived") });
+          }
+          return { state: "clear", retries };
+        }
         return result({ state: "unconfirmed", retries, staged: false,
           reason: again(seen === "unreadable" ? "its input box couldn't be read" : "its input box did not confirm that this message was submitted") });
       }
