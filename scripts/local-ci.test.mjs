@@ -170,3 +170,33 @@ test('stage preparation failure invalidates stale PASS before preparation starts
   assert.match(receipt.error, /ps preparation failed/);
   assert.equal(stored(options.root).status, 'FAIL');
 });
+
+test('a scoped registry install can coexist with workspace links but cannot substitute for one', async t => {
+  const { checkDependencyRoot } = await import('./gate-lane-hermeticity.mjs');
+  const { symlinkSync } = await import('node:fs');
+  const { root } = fixture(t);
+  const scope = join(root, 'node_modules/@openrig');
+  mkdirSync(join(scope, 'studio/node_modules/semver'), { recursive: true });
+  mkdirSync(join(root, 'packages/studio'), { recursive: true });
+  symlinkSync('../../packages/studio', join(scope, 'studio-ui'));
+  const registry = { resolved: 'https://registry.npmjs.org/@openrig/studio/-/studio-1.tgz', integrity: 'fixture' };
+  const packages = {
+    '': { workspaces: ['packages/studio'] },
+    'packages/studio': { name: '@openrig/studio-ui' },
+    'node_modules/@openrig/studio-ui': { link: true, resolved: 'packages/studio' },
+    'node_modules/@openrig/studio': registry,
+    'node_modules/@openrig/studio/node_modules/semver': { inBundle: true },
+  };
+  const check = () => {
+    writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ packages }));
+    return checkDependencyRoot(root, { log() {} });
+  };
+  assert.equal(check().checked, 1);
+  packages['node_modules/@openrig/studio-ui'] = registry;
+  assert.throws(check, /no lock-derived workspace target/);
+  delete packages['node_modules/@openrig/studio-ui'];
+  assert.throws(check, /zero scoped/);
+  symlinkSync('../../packages/studio', join(scope, 'studio-apps'));
+  packages['node_modules/@openrig/studio-apps'] = registry;
+  assert.throws(check, /installed in this worktree/);
+});
