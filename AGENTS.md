@@ -18,6 +18,8 @@ Keep changes focused; prefer existing commands, configuration and skills before 
 
 ## Work and delivery
 
+- Sync from `upstream/main` using the [fork update procedure](docs/reference/local-ci.md#sync-upstream). Preview with `node scripts/fork-sync.mjs preview`, keep release files upstream-owned and preserve both parents through the PR merge.
+
 - Use a sibling worktree under `~/Project` on a `codex/` branch. Preserve the primary checkout and others' edits. Use conventional commits; no version bumps or `CHANGELOG.md` edits.
 - When using a team, assign explicit ownership and one installation/daemon operator. Keep owned work and handoffs in OpenRig's durable queue; distinguish message delivery, ownership, completion and reviewer acceptance.
 - Run the smallest checks that exercise the change. Documentation-only edits need placement, link and diff checks, not a full test rerun. Separate source/stub evidence from real-provider evidence.

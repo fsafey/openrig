@@ -104,6 +104,8 @@ export function localStages(root, scratch, dockerHost, preparePs = prepareLocalP
   const test = (name, args) => command(name, ['/usr/bin/sandbox-exec', '-D', `IPC_ROOT=${suite}`, '-p', profile, '/bin/bash', '-c',
     'set -euo pipefail; node scripts/ci-macos-process-probe.mjs; export PATH="$TMPDIR/bin:$PATH"; exec "$@"', 'local-ci', 'npm', ...args], { env: suiteEnv });
   return [
+    // A computed merge base would also pass after losing upstream ancestry through a squash.
+    command('fork-sync', ['node', 'scripts/fork-sync.mjs', 'verify', '--target', readFileSync(new URL('./fork-upstream.txt', import.meta.url), 'utf8').trim()]),
     command('install', ['npm', 'ci'], { after: () => checkDependencyRoot(root) }),
     command('build', ['npm', 'run', 'build']),
     command('lint', ['npm', 'run', 'lint']),

@@ -13,6 +13,7 @@
     "packages/tui"
   ],
   "scripts": {
+    "ci:local": "node scripts/local-ci.mjs",
     "build": "npm run build --workspaces",
     "test": "npm run test:repo && npm run test:workspaces",
     "test:repo": "npm run build -w packages/work-rules && npm run build -w packages/daemon && node --test --test-concurrency=1 scripts/*.test.mjs && node --import tsx scripts/check-first-run-references.mjs && node scripts/check-docs-guard.mjs && node scripts/mirror-skills.mjs --check && node scripts/generate-context-packs.mjs --check",
@@ -30,8 +31,7 @@
     "generate-context-packs:check": "node scripts/generate-context-packs.mjs --check",
     "gate:substance": "node scripts/check-substance-gate.mjs",
     "gate": "node scripts/gate-lane.mjs",
-    "test:mcp-package": "node scripts/test-mcp-package.mjs",
-    "ci:local": "node scripts/local-ci.mjs"
+    "test:mcp-package": "node scripts/test-mcp-package.mjs"
   },
   "engines": {
     "node": "^22.14.0 || ^24",

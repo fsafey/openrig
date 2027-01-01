@@ -64,9 +64,11 @@ test('production plan contains every suite, package inventory and full scenario 
   const { root } = fixture(t);
   const stages = localStages(root, root, 'unix:///selected/docker.sock', () => ({ sha256: 'signed-copy-hash' }));
   assert.deepEqual(stages.map(stage => stage.name), [
-    'install', 'build', 'lint', 'repo-tests', 'test-daemon', 'test-cli', 'test-tui', 'test-ui', 'test-work-rules', 'test-studio',
+    'fork-sync', 'install', 'build', 'lint', 'repo-tests', 'test-daemon', 'test-cli', 'test-tui', 'test-ui', 'test-work-rules', 'test-studio',
     'pack-cli', 'pack-daemon', 'pack-tui', 'installed-scenarios',
   ]);
+  assert.deepEqual(stages[0].argv.slice(0, 4), ['node', 'scripts/fork-sync.mjs', 'verify', '--target']);
+  assert.match(stages[0].argv[4], /^[0-9a-f]{40}$/);
   for (const stage of stages) {
     assert.deepEqual(Object.keys(stage.env).sort(), (stage.name.startsWith('test-')
       ? ['HOME', 'PATH', 'TMPDIR', 'TMUX_TMPDIR', 'OPENRIG_CI_PS_COPY_SHA256', 'OPENRIG_CI_PS_PROVENANCE', 'CI', 'TERM']
