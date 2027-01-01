@@ -11,7 +11,7 @@ import { studioGet } from "../../daemon/assets/plugins/openrig-core/skills/diges
 const listen = (srv, at) => new Promise((r) => srv.listen(at, () => r(srv)));
 
 test("a port behind a sign-in door (403) reads through Studio's local socket when this user runs one Studio; otherwise the refusal stands", async (t) => {
-  const home = fs.mkdtempSync(path.join("/tmp", "dg-")), was = process.env.HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dg-")), was = process.env.HOME;
   t.after(() => { process.env.HOME = was; fs.rmSync(home, { recursive: true, force: true }); });
   const door = await listen(http.createServer((_q, res) => { res.statusCode = 403; res.end("{}"); }), 0);
   t.after(() => door.close());

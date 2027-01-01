@@ -358,7 +358,7 @@ test("Studio is read over 127.0.0.1 with its own port as Host when there's no lo
 test("Studio is read on its own port, never first through the default socket another Studio on this machine may hold", async (t) => {
   // Two Studios for one user: this one (its config names a port and no socket) and another listening on the default socket path. Reading
   // the default socket first answered with the other Studio's Needs you: empty while this person's questions waited.
-  const home = fs.mkdtempSync(path.join("/tmp", "pr-")), old = process.env.HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pr-")), old = process.env.HOME;
   t.after(() => { process.env.HOME = old; fs.rmSync(home, { recursive: true, force: true }); });
   process.env.HOME = home; fs.mkdirSync(path.join(home, ".studio-ui"));
   const other = http.createServer((req, res) => res.end(JSON.stringify({ items: [] })));

@@ -66,6 +66,7 @@ The gate requires a clean committed HEAD and performs these stages without skips
 5. Clean installed-package Linux scenarios on the explicitly selected local
    Docker socket: healthy/lost-baton/healthy for fixture and library cases,
    plus addressed transcript and capture scenarios.
+6. Run both Studio browser test files with the installed testbed's Node 22 and a digest-pinned Playwright Chromium image. The macOS sandbox stops Chrome's child processes, so the Mac Studio run explicitly defers these tests to this required Linux stage. Docker pulls the public image if absent. The browser container has no network or host mounts, a read-only root filesystem and no Linux capabilities. It receives only the testbed Node binary and committed Studio files.
 
 The six package suites use the existing macOS network sandbox and process-observation probe,
 with scratch HOME and temporary sockets and no inherited provider configuration.

@@ -65,14 +65,14 @@ test('production plan contains every suite, package inventory and full scenario 
   const stages = localStages(root, root, 'unix:///selected/docker.sock', () => ({ sha256: 'signed-copy-hash' }));
   assert.deepEqual(stages.map(stage => stage.name), [
     'fork-sync', 'install', 'build', 'lint', 'repo-tests', 'test-daemon', 'test-cli', 'test-tui', 'test-ui', 'test-work-rules', 'test-studio',
-    'pack-cli', 'pack-daemon', 'pack-tui', 'installed-scenarios',
+    'pack-cli', 'pack-daemon', 'pack-tui', 'installed-scenarios', 'studio-browser',
   ]);
   assert.deepEqual(stages[0].argv.slice(0, 4), ['node', 'scripts/fork-sync.mjs', 'verify', '--target']);
   assert.match(stages[0].argv[4], /^[0-9a-f]{40}$/);
   for (const stage of stages) {
     assert.deepEqual(Object.keys(stage.env).sort(), (stage.name.startsWith('test-')
-      ? ['HOME', 'PATH', 'TMPDIR', 'TMUX_TMPDIR', 'OPENRIG_CI_PS_COPY_SHA256', 'OPENRIG_CI_PS_PROVENANCE', 'CI', 'TERM']
-      : stage.name === 'installed-scenarios' ? ['HOME', 'PATH', 'TMPDIR', 'CI', 'TERM', 'DOCKER_HOST']
+      ? ['HOME', 'PATH', 'TMPDIR', 'TMUX_TMPDIR', 'OPENRIG_CI_PS_COPY_SHA256', 'OPENRIG_CI_PS_PROVENANCE', 'CI', 'TERM', ...(stage.name === 'test-studio' ? ['STUDIO_UI_NO_BROWSER'] : [])]
+      : ['installed-scenarios', 'studio-browser'].includes(stage.name) ? ['HOME', 'PATH', 'TMPDIR', 'CI', 'TERM', 'DOCKER_HOST']
       : ['HOME', 'PATH', 'TMPDIR', 'CI', 'TERM']).sort());
   }
   const repo = stages.find(stage => stage.name === 'repo-tests');
@@ -82,7 +82,9 @@ test('production plan contains every suite, package inventory and full scenario 
   assert.equal(suite.env.OPENRIG_CI_PS_COPY_SHA256, 'signed-copy-hash');
   assert.equal(suite.argv[0], '/usr/bin/sandbox-exec');
   assert.match(suite.argv[7], /process-probe.*export PATH/s);
-  assert.deepEqual(stages.at(-1).argv, ['bash', 'scripts/run-pr-scenarios.sh', '--local']);
+  assert.deepEqual(stages.at(-2).argv, ['bash', 'scripts/run-pr-scenarios.sh', '--local']);
+  assert.equal(stages.find(stage => stage.name === 'test-studio').env.STUDIO_UI_NO_BROWSER, '1');
+  assert.deepEqual(stages.at(-1).argv, ['bash', 'scripts/local-studio-browser.sh']);
 });
 
 test('post-install ownership rejection marks stage failed and stops execution', t => {
