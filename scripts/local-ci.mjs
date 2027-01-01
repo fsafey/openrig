@@ -132,7 +132,8 @@ async function main() {
   const root = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'));
   await withLocalCiLane(() => {
     // Use /private/tmp on macOS so sandbox socket paths have no /tmp symlink alias.
-    const scratch = realpathSync(mkdtempSync('/private/tmp/openrig-local-ci-'));
+    // Leave room for worker subdirectories and relative Unix socket paths (104 bytes on macOS).
+    const scratch = realpathSync(mkdtempSync('/private/tmp/oc-'));
     try {
       const receipt = qualify({ root, stages: () => localStages(root, scratch, process.env.DOCKER_HOST), validate: () => {
         checkExistingDependencies(root);

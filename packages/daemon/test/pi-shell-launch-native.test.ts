@@ -1,3 +1,4 @@
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -383,7 +384,7 @@ await main();
       if (mode === "long-tmpdir-retry") {
         expect(send).toHaveBeenCalledTimes(2);
         expect(await send.mock.results[0]!.value).toMatchObject({ ok: false, code: "launch_path_too_long" });
-        expect(send.mock.calls[1]![1].startsWith(`${process.execPath} '`)).toBe(true);
+        expect(send.mock.calls[1]![1].startsWith(`${durableNodeExecutable()} '`)).toBe(true);
         expect(send.mock.calls[0]![1]).toContain(`--launch-wrapper-arg ${quote(wrapperBin)}`);
         expect(send.mock.calls[1]![1]).toContain(`--launch-wrapper-arg ${quote(wrapperBin)}`);
       }

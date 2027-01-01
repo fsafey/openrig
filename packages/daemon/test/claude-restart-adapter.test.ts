@@ -101,7 +101,8 @@ describe("buildRestartCommand, classic launch", () => {
 
   // #3245: the kept arguments can predate the setting, so the relaunch adds the seat's skill reads, once, before --resume.
   it("allows reading the seat's skill list and skills with --allowedTools, with the setting off only, without repeating a carried rule", async () => {
-    const reads = { files: ["/home/seat/catalog.md"], trees: ["/home/seat/plugin/skills"] };
+    // /home can resolve through an extra system volume on macOS, adding a second read rule.
+    const reads = { files: ["/openrig-fixture/seat/catalog.md"], trees: ["/openrig-fixture/seat/plugin/skills"] };
     const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, sideloadOffReads: () => reads });
     const build = async (claudeSideload: boolean, args: string[]) => {
       const built = await adapter.buildRestartCommand(binding({ claudeSideload }), { resumeToken: TOKEN, executable: CLAUDE, args, configDir: null });
@@ -109,9 +110,9 @@ describe("buildRestartCommand, classic launch", () => {
       return built.core;
     };
     expect(await build(false, ["--model", "opus"])).toContain(
-      `'--model' 'opus' '--allowedTools' 'Read(//home/seat/catalog.md)' 'Read(//home/seat/plugin/skills/**)' '--resume' '${TOKEN}'`);
+      `'--model' 'opus' '--allowedTools' 'Read(//openrig-fixture/seat/catalog.md)' 'Read(//openrig-fixture/seat/plugin/skills/**)' '--resume' '${TOKEN}'`);
     expect(await build(true, ["--model", "opus"])).not.toContain("--allowedTools");
-    const carried = await build(false, ["--allowedTools", "Read(//home/seat/catalog.md)", "Read(//home/seat/plugin/skills/**)"]);
+    const carried = await build(false, ["--allowedTools", "Read(//openrig-fixture/seat/catalog.md)", "Read(//openrig-fixture/seat/plugin/skills/**)"]);
     expect(carried.match(/--allowedTools/g)).toHaveLength(1);
   });
 
