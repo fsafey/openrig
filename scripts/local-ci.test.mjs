@@ -64,7 +64,7 @@ test('production plan contains every suite, package inventory and full scenario 
   const { root } = fixture(t);
   const stages = localStages(root, root, 'unix:///selected/docker.sock', () => ({ sha256: 'signed-copy-hash' }));
   assert.deepEqual(stages.map(stage => stage.name), [
-    'install', 'build', 'lint', 'repo-tests', 'test-daemon', 'test-cli', 'test-tui', 'test-ui',
+    'install', 'build', 'lint', 'repo-tests', 'test-daemon', 'test-cli', 'test-tui', 'test-ui', 'test-work-rules', 'test-studio',
     'pack-cli', 'pack-daemon', 'pack-tui', 'installed-scenarios',
   ]);
   for (const stage of stages) {

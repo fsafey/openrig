@@ -463,6 +463,57 @@ roles:
     expect(fs.existsSync(skillPath)).toBe(false);
   });
 
+  it("returns a conflict when a skill has changed since installation, and discards the edits only when asked", async () => {
+    writePkg(pkgDir, VALID_MANIFEST_YAML, { "skills/helper/SKILL.md": SKILL_CONTENT });
+    const install = await app.request("/api/packages/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: pkgDir, targetRoot: targetDir, runtime: "claude-code" }),
+    });
+    const { installId } = await install.json();
+    const skillPath = path.join(targetDir, ".claude", "skills", "helper", "SKILL.md");
+    fs.appendFileSync(skillPath, "\nMy edits");
+
+    const res = await app.request(`/api/packages/${installId}/rollback`, { method: "POST" });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "rollback_conflict", error: expect.stringContaining(skillPath), editedFiles: [skillPath] });
+
+    const send = (body: string) => app.request(`/api/packages/${installId}/rollback`, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+    for (const body of ["{}", '{"discardEdits":"no"}', "null", "{"]) expect((await send(body)).status).toBe(409);
+    expect(fs.readFileSync(skillPath, "utf-8")).toContain("My edits");
+    const discarded = await send('{"discardEdits":true}');
+    expect(discarded.status).toBe(200);
+    expect(await discarded.json()).toMatchObject({ deleted: [skillPath], discardedEdits: [skillPath] });
+    expect(fs.existsSync(skillPath)).toBe(false);
+  });
+
+  it("doesn't run a rollback whose body arrives after another one finished", async () => {
+    writePkg(pkgDir, VALID_MANIFEST_YAML, { "skills/helper/SKILL.md": SKILL_CONTENT });
+    const install = await app.request("/api/packages/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: pkgDir, targetRoot: targetDir, runtime: "claude-code" }),
+    });
+    const { installId } = await install.json();
+    const skillPath = path.join(targetDir, ".claude", "skills", "helper", "SKILL.md");
+
+    let finishBody = () => {};
+    const slowBody = new ReadableStream({ start(controller) {
+      finishBody = () => { controller.enqueue(new TextEncoder().encode('{"discardEdits":true}')); controller.close(); };
+    } });
+    const slow = app.request(`/api/packages/${installId}/rollback`, { method: "POST", body: slowBody, duplex: "half" } as RequestInit);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect((await app.request(`/api/packages/${installId}/rollback`, { method: "POST" })).status).toBe(200);
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    fs.writeFileSync(skillPath, "My new notes");
+    finishBody();
+
+    const late = await slow;
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ code: "not_applied" });
+    expect(fs.readFileSync(skillPath, "utf-8")).toBe("My new notes");
+  });
+
   // --- Test 11: POST /rollback not found → 404 ---
   it("POST /api/packages/:installId/rollback not found → 404", async () => {
     const res = await app.request("/api/packages/nonexistent-id/rollback", {
@@ -1297,4 +1348,22 @@ describe("AgentSpec validation route", () => {
     expect(body.valid).toBe(false);
     expect(body.errors.length).toBeGreaterThan(0);
   });
+  it("uses the posted wrapper's source path and names an unavailable source context", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "validate-wrapper-"));
+    try {
+      fs.mkdirSync(path.join(root, "stock"));
+      fs.writeFileSync(path.join(root, "stock", "agent.yaml"), 'name: stock\nversion: "1.0"\nprofiles: {}\n');
+      const yaml = 'name: custom\nversion: "1.0"\nwraps: { ref: "local:../stock" }\nprofiles: {}\n';
+      const request = (body: string, source?: string) => app.request(
+        "/api/agents/validate" + (source ? "?sourcePath=" + encodeURIComponent(source) : ""),
+        { method: "POST", headers: { "Content-Type": "text/yaml" }, body });
+      expect(await (await request(yaml, path.join(root, "custom", "agent.yaml"))).json()).toEqual({ valid: true, errors: [] });
+      const missing = await (await request(yaml.replace("../stock", "../missing"), path.join(root, "custom", "agent.yaml"))).json();
+      expect(missing).toMatchObject({ valid: false, resolution: "not_resolvable", errors: ["No agent.yaml found at " + path.join(root, "missing", "agent.yaml")] });
+      expect(await (await request(yaml)).json()).toMatchObject({ valid: null, resolution: "unknown" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 });

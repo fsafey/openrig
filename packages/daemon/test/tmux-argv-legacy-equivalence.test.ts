@@ -66,6 +66,7 @@ function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: 
   freshServer?: boolean } = {}): TmuxAdapter {
   const execs: string[] = [];
   // #3253: no server until `tmux -D` starts one, whose global environment holds the unusable bus address it was given.
+  // The start prints the started tmux's process id, so the start's mark is asked for too.
   let serverUp = !opts.freshServer;
   const fileOps: TmuxFileOps = {
     writeFile: async () => {},
@@ -76,7 +77,7 @@ function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: 
   const adapter = new TmuxAdapter(async (cmd) => {
     execs.push(cmd);
     if (!serverUp) {
-      if (/ -D /.test(cmd)) { serverUp = true; return ""; }
+      if (/ -D /.test(cmd)) { serverUp = true; return "4242\n"; }
       throw new Error(`Command failed: ${cmd}\nno server running on /tmp/tmux-1000/default`);
     }
     if (opts.freshServer && cmd === "tmux show-environment -g") return `DBUS_SESSION_BUS_ADDRESS=${TMUX_SERVER_SESSION_BUS}\nHOME=/h\n`;
@@ -193,6 +194,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.readAllPaneProcesses();
   await a.readPaneLastActivity(SESSION);
   await a.listClients();
+  await a.listClientSizes();
   await a.listSessionClientTerminals(SESSION);
   await a.lastClientActivity(SESSION);  // #3076: the client activity read right before an automatic paste
   await a.switchClient("/dev/ttys001", SESSION);
@@ -220,9 +222,7 @@ describe.skipIf(process.platform === "win32")("tmux argv and legacy shell string
 
   it("every run() call site hands tmux the same arguments on both paths", async () => {
     const calls = await driveEveryMethod();
-    // Sites under a native-Windows guard (psmux terminal or win32 startup) cannot run on POSIX; the psmux suites cover them.
-    const nativeOnly = new Set([1850, 2058, 2091, 2094, 2130, 3238]);
-    expect([...new Set(calls.map((c) => c.site))].sort((x, y) => x - y)).toEqual(runSites().filter((site) => !nativeOnly.has(site)));
+    expect([...new Set(calls.map((c) => c.site))].sort((x, y) => x - y)).toEqual(runSites());
     const words = await shellWords(calls.map((c) => c.legacy));
     expect(words).toHaveLength(calls.length);
     calls.forEach((c, i) => {

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import type Database from "better-sqlite3";
 import { CmuxAdapter } from "../src/adapters/cmux.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux.js";
@@ -221,6 +222,43 @@ describe("Session routes", () => {
     expect(sessionRegistry.getSessionsForRig(rig.id)).toEqual([]);
   });
 
+  it("POST .../launch passes a kept model with an explicit snapshot to the launch", async () => {
+    const { app, rigRepo, restoreOrchestrator } = createTestApp(db);
+    const rig = rigRepo.createRig("keep-model");
+    rigRepo.addNode(rig.id, "worker", { runtime: "codex" });
+    const launchSingleNode = vi.spyOn(restoreOrchestrator, "launchSingleNode").mockResolvedValue({
+      ok: true, launched: [], alreadyRunning: [], failedTargets: [], unmatchedIds: [],
+      nonTargetEffects: { mode: "unchanged", reason: null, affected: [] },
+    } as any);
+    await app.request(`/api/rigs/${rig.id}/nodes/worker/launch`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshotId: "snap-1", keepModel: " gpt-6.1-sol " }),
+    });
+    expect(launchSingleNode).toHaveBeenCalledWith(rig.id, "worker", expect.objectContaining({ snapshotId: "snap-1", keepModel: "gpt-6.1-sol" }));
+  });
+
+  it.each([
+    [{ keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: null, keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "", keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "  ", keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "snap-1", keepModel: "  " }, "invalid_keep_model"],
+    [{ snapshotId: "snap-1", keepModel: 7 }, "invalid_keep_model"],
+    [{ keepModel: "gpt-6.1-sol", retryStartupFrom: { member: { id: "worker" }, rigRoot: "/project" } }, "invalid_retry"],
+  ])("POST .../launch refuses a kept model it can't apply: %j -> %s", async (body, code) => {
+    const { app, rigRepo, sessionRegistry, restoreOrchestrator } = createTestApp(db);
+    const rig = rigRepo.createRig("keep-model-usage");
+    rigRepo.addNode(rig.id, "worker", { runtime: "codex" });
+    const launchSingleNode = vi.spyOn(restoreOrchestrator, "launchSingleNode");
+    const res = await app.request(`/api/rigs/${rig.id}/nodes/worker/launch`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ ok: false, code });
+    expect(launchSingleNode).not.toHaveBeenCalled();
+    expect(sessionRegistry.getSessionsForRig(rig.id)).toEqual([]);
+  });
+
   it.each([false, true])("POST .../launch rejects a recreated snapshot seat before dispatch (pod: %s)", async pod => {
     const tmux = mockTmuxAdapter();
     const createSession = vi.spyOn(tmux, "createSession");
@@ -381,6 +419,22 @@ describe("Session routes", () => {
     expect(freshLaunch).not.toHaveBeenCalled();
     expect(body.ok).toBe(false);
     expect(JSON.stringify(body.launched)).toContain("tmux new-session failed");
+  });
+
+  // rig launch <rig> --seats a,b names its seats: the route asks for each to be launched as a one-seat launch of it would be.
+  it("POST .../nodes/launch-subset launches the named seats as named seats", async () => {
+    const spy = vi.spyOn(RestoreOrchestrator.prototype, "launchNodeSubset");
+    try {
+      const { app, rigRepo } = createTestApp(db);
+      const podRepo = new PodRepository(db);
+      const rig = rigRepo.createRig("named-subset-rig");
+      const pod = podRepo.createPod(rig.id, "dev", "Development");
+      rigRepo.addNode(rig.id, "dev.driver", { runtime: "claude-code", podId: pod.id });
+      await app.request(`/api/rigs/${rig.id}/nodes/launch-subset`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seats: ["dev.driver"] }),
+      });
+      expect(spy).toHaveBeenCalledWith(rig.id, ["dev.driver"], expect.objectContaining({ namedSeats: true }));
+    } finally { spy.mockRestore(); }
   });
 
   it("POST .../nodes/launch-subset returns no_usable_snapshot without snapshot", async () => {

@@ -6,6 +6,8 @@ import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import { SeatStatusService } from "../src/domain/seat-status-service.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -36,6 +38,23 @@ describe("SeatStatusService", () => {
     db.close();
   });
 
+  it("returns the recorded notes folder only for the current occupant, and clears a removed grant", () => {
+    const rig = rigRepo.createRig("notes-status");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    const name = "worker@notes-status";
+    sessionRegistry.registerSession(node.id, name);
+    const generation = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+    const store = new AppliedLaunchObservationStore(db);
+    store.recordGeneration(generation, { ...observeClaudePermission("--permission-mode plan"), claudeNotesFolder: "/own-notes" });
+    expect(service.getStatus(name)).toMatchObject({ ok: true, status: { permissions: {
+      lastLaunchArguments: { claudeNotesFolder: "/own-notes" }, nativeEffect: "unverified" } } });
+    store.updateCurrentClaudeSettings(node.id, generation, { claudeNotesFolder: null });
+    const status = service.getStatus(name);
+    expect(status.ok && status.status.permissions.lastLaunchArguments).not.toHaveProperty("claudeNotesFolder");
+    sessionRegistry.registerSession(node.id, name);
+    expect(service.getStatus(name)).toMatchObject({ ok: true, status: { permissions: { lastLaunchArguments: null } } });
+  });
+
   it("exposes the cached needs-input oracle without another pane read", () => {
     const rig = rigRepo.createRig("hook-status");
     const node = rigRepo.addNode(rig.id, "worker", { runtime: "codex" });
@@ -49,6 +68,25 @@ describe("SeatStatusService", () => {
     expect(new SeatStatusService({ rigRepo, seatActivity: oracle }).getStatus(name)).toMatchObject({ ok: true, status: {
       activityState: { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } },
     } });
+  });
+
+  it("projects activity only for the selected node on direct status reads", () => {
+    const rig = rigRepo.createRig("direct-status");
+    const nodes = ["selected", "other"].map((name) => {
+      const node = rigRepo.addNode(rig.id, name, { runtime: "pi" });
+      const session = sessionRegistry.registerSession(node.id, `${name}@direct-status`);
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateBinding(node.id, { tmuxSession: session.sessionName });
+      return node;
+    });
+    const oracle = new SeatActivityService({ tmux: { readPaneLastActivity: async () => { throw new Error("no pane reads"); } } });
+    const observed: string[] = [];
+    oracle.getSeatActivity = (session) => { observed.push(session); return null; };
+    const service = new SeatStatusService({ rigRepo, seatActivity: oracle });
+    const byName = service.getStatus("selected@direct-status");
+    expect(byName).toMatchObject({ ok: true, status: { logical_id: "selected" } });
+    expect(service.getStatusByNodeId(nodes[0]!.id)).toEqual(byName);
+    expect(observed).toEqual(["selected@direct-status", "selected@direct-status"]);
   });
 
   it("reports a recorded standby only for the stopped session that owns the pane", () => {
@@ -66,6 +104,37 @@ describe("SeatStatusService", () => {
     const status = service.getStatus(session.sessionName);
     expect(status).toMatchObject({ ok: true, status: { session_status: "running" } });
     expect(status.ok && status.status).not.toHaveProperty("standby_stopped");
+  });
+
+  it("reports an on_demand seat put to sleep after its work (work_done) as standby and on demand", () => {
+    const rig = rigRepo.createRig("on-demand-status");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "pi" });
+    const session = sessionRegistry.registerSession(node.id, "worker@on-demand-status");
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: session.sessionName, tmuxPane: "%1" });
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify({ version: 1, rigRoot: "/tmp", rigSpec: {
+      version: "0.2", name: "on-demand-status", pods: [{ id: "worker", label: "W", onDemand: true,
+        members: [{ id: "worker", agentRef: "local:a", profile: "default", runtime: "pi", cwd: "/tmp" }], edges: [] }], edges: [] } }), node.id);
+    sessionRegistry.markIntentionallyStopped(session.id);
+    new EventBus(db).emit({ type: "session.stopped", rigId: rig.id, nodeId: node.id, sessionId: session.id,
+      sessionName: session.sessionName, operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|42|100|%1" } as never);
+    expect(service.getStatus(session.sessionName)).toMatchObject({ ok: true, status: { session_status: "exited", standby_stopped: true, on_demand: true } });
+    // The flag alone doesn't make it sleep: the line says whether it does here, and why not.
+    const base = { enabled: true, observe: false, idleThresholdMinutes: 240, maxReapsPer24h: 12, onDemandQuietSeconds: 120, protectedRigs: [], optInRigs: [] };
+    const read = (settings: typeof base | null) => new SeatStatusService({ rigRepo, readReaperSettings: () => { if (!settings) throw new Error("unreadable"); return settings; } })
+      .getStatus(session.sessionName);
+    expect(read(base)).toMatchObject({ status: { on_demand_sleep: "on" } });
+    expect(read({ ...base, enabled: false })).toMatchObject({ status: { on_demand_sleep: "seat_scale_off" } });
+    expect(read({ ...base, observe: true })).toMatchObject({ status: { on_demand_sleep: "observe_only" } });
+    expect(read({ ...base, protectedRigs: ["on-demand-status"] })).toMatchObject({ status: { on_demand_sleep: "rig_protected" } });
+    expect(read(null)).toMatchObject({ status: { on_demand_sleep: "unknown" } });
+    // After the reaper's recorded end, nothing sleeps until it's cleared: the line says so, and why.
+    // Awake where it does sleep: the reaper's latest reason for leaving it awake (a draft in its box).
+    const resumed = sessionRegistry.registerSession(node.id, session.sessionName);
+    sessionRegistry.updateStatus(resumed.id, "running");
+    expect(new SeatStatusService({ rigRepo, readReaperSettings: () => base, reaperDecision: () => ({ decision: "input-not-empty", at: 0 }) })
+      .getStatus(session.sessionName)).toMatchObject({ status: { on_demand_sleep: "on", reaper_decision: "input-not-empty" } });
+    db.prepare("UPDATE seat_reaper_control SET terminal_reason = 'reap-cap' WHERE singleton = 1").run();
+    expect(read(base)).toMatchObject({ status: { on_demand_sleep: "reaper_stopped", reaper_end: "reap-cap" } });
   });
 
   it("reads only the selected node input route and observes route changes", () => {

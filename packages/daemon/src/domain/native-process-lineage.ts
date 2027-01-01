@@ -1,6 +1,6 @@
 import { parseWindowsProcesses, readWindowsProcessesStrict } from "./windows-process-table.js";
 export { parseWindowsProcesses, readWindowsProcessesStrict } from "./windows-process-table.js";
-import { isShellForeground } from "./shell-classifier.js";
+import { isShellForeground, isWindowsShellHost } from "./shell-classifier.js";
 import { EMPTY_CLAUDE_MCP_CONFIG } from "./claude-mcp.js";
 import { isClaudePluginChannel } from "./claude-plugin-channels.js";
 import { runAsyncSite } from "./sync-site-wrap.js";
@@ -17,10 +17,11 @@ import { windowsScopedShellPid } from "./windows-cmd-bridge.js";
 export interface NativeProcessRow {
   platform?: "win32";
   identityReadable?: false;
+  ended?: true;
   pid: number;
   ppid: number;
   command: string;
-  /** Exact OS argv for native Codex. Missing, malformed, or unreadable argv never proves Codex identity. */
+  /** Exact OS argv for native processes. Claude prompt boundaries require it; Codex identity always requires it. */
   argv?: string[] | null;
   pgid?: number;
   tpgid?: number;
@@ -28,13 +29,13 @@ export interface NativeProcessRow {
   /** OS executable path, not argv[0], for otherwise unresolved Claude rows. */
   executablePath?: string;
   startedAt?: string;
-  /** The run state's letter, where it was read (Linux /proc); `Z` is a zombie. */
+  /** The run state's letter, where it was read (Linux /proc or macOS ps); `Z` is a zombie. */
   state?: string;
 }
 
 export type NativeRuntime = "claude-code" | "codex";
 
-function tokens(command: string): string[] {
+function tokens(command: string, limit = Infinity): string[] {
   // ps flattens argv: inline settings JSON retains its string delimiters.
   // A quote inside a name or filename is literal, not a shell span delimiter.
   // A `--settings` or `--mcp-config` JSON value keeps the spaces between its members too, as in
@@ -69,6 +70,7 @@ function tokens(command: string): string[] {
       depth -= 1;
     } else if (/\s/.test(char) && depth === 0) {
       append(index);
+      if (result.length >= limit) return result;
       start = index + 1;
     }
   }
@@ -76,6 +78,11 @@ function tokens(command: string): string[] {
   // promote text inside settings into apparent top-level identity options.
   append(command.length);
   return result;
+}
+
+function firstToken(command: string): string {
+  // Executable checks do not need to scan or allocate the rest of a process's argv.
+  return tokens(command, 1)[0] ?? "";
 }
 
 function executableName(token: string): string {
@@ -86,12 +93,26 @@ function windowsExecutableName(token: string): string {
   return executableName(token).replace(/\.com$/, "");
 }
 
-function rowArgv(row: NativeProcessRow): string[] {
+// Other agents can share the console. Only known psmux child labels qualify for the fallback.
+export function windowsClaudePaneLabel(command: string | null | undefined): "claude" | "node" | "child" | null {
+  const name = windowsExecutableName(command?.trim() ?? "");
+  if (name === "claude" || name === "node") return name;
+  return isWindowsShellHost(name) || ["git", "reg", "termsig"].includes(name) ? "child" : null;
+}
+
+type ProcessCommand = Pick<NativeProcessRow, "command" | "platform" | "argv" | "executablePath">;
+
+function rowArgv(row: ProcessCommand): string[] {
   return row.platform === "win32" ? parseWindowsCommandLine(row.command) : tokens(row.command);
 }
 
-function claudeProcessArgs(row: NativeProcessRow): string[] {
-  const argv = rowArgv(row);
+function claudeExactArgv(row: ProcessCommand): string[] | null {
+  if (row.platform === "win32") return rowArgv(row);
+  return validNativeArgv(row) && claudeExecutable(row.argv[0]!) ? row.argv : null;
+}
+
+function claudeProcessArgs(row: ProcessCommand): string[] {
+  const argv = claudeExactArgv(row) ?? rowArgv(row);
   return argv.slice(row.platform === "win32" && windowsExecutableName(row.executablePath ?? "") === "node" ? 2 : 1);
 }
 
@@ -133,7 +154,7 @@ function nixWrappedClaudeExecutable(path: string, selectedExecutable?: string): 
 }
 
 function claudeProcess(row: NativeProcessRow, selectedExecutable?: string): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   if (!claudeExecutable(argv0, selectedExecutable)) return false;
   const osName = row.executableName ?? "";
   if (executableName(osName) === executableName(argv0)) return true;
@@ -147,7 +168,7 @@ function claudeProcess(row: NativeProcessRow, selectedExecutable?: string): bool
 }
 
 function needsClaudeExecutablePath(row: NativeProcessRow): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   const osName = row.executableName ?? "";
   return claudeExecutable(argv0)
     && executableName(osName) !== executableName(argv0)
@@ -166,31 +187,29 @@ function claudeProcessAfterScript(row: NativeProcessRow): boolean {
   // The OS name is the file's own name, or `claude`, which the native installer's versioned binary sets for itself when
   // a launcher execs it through its `claude` symlink (#2341).
   const osName = executableName(row.executableName ?? "");
-  return claudeExecutable(tokens(row.command)[0] ?? "") && claudeExecutable(path)
+  return claudeExecutable(firstToken(row.command)) && claudeExecutable(path)
     && (executableName(path) === osName || osName === "claude");
 }
 
 // The rows whose OS path the script rule reads: a foreground process whose argv[0] is a path named `claude` and
 // whose OS name is `claude`. A bare `claude` title carries no path and keeps today's result without a read.
 function mayBeClaudeAfterScript(row: NativeProcessRow): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   return argv0.startsWith("/") && executableName(argv0) === "claude" && executableName(row.executableName ?? "") === "claude"
     && row.pgid !== undefined && row.pgid > 0 && row.pgid === row.tpgid;
 }
 
-function commandUsesExpectedToken(command: string, runtime: NativeRuntime, expectedToken: string): boolean {
-  // Codex takes the exact-argv selector in findExactNativeResumeProcess before this Claude-only search.
+function commandUsesExpectedToken(row: NativeProcessRow, runtime: NativeRuntime, expectedToken: string): boolean {
+  // The legacy lineage search can match a fork's parent; strict proof below still requires the fork's own identity.
   if (runtime !== "claude-code") return false;
-  const argv = tokens(command);
+  const exact = claudeExactArgv(row);
+  const argv = exact ?? rowArgv(row);
   const executableIndex = argv.findIndex((token) => claudeExecutable(token));
   if (executableIndex < 0) return false;
-  const args = argv.slice(executableIndex + 1);
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
-    if ((arg === "--resume" || arg === "--session-id") && args[index + 1] === expectedToken) return true;
-    if (arg === `--resume=${expectedToken}` || arg === `--session-id=${expectedToken}`) return true;
-  }
-  return false;
+  const parsed = claudeArgvIds(argv.slice(executableIndex + 1), exact !== null);
+  if (!parsed) return false;
+  return parsed.fork ? parsed.ids.resume === expectedToken || parsed.ids["session-id"] === expectedToken
+    : claudeArgvIdentity(parsed.ids, false) === expectedToken;
 }
 
 // Interactive options can appear before or after `resume`/`fork`. Their values
@@ -253,8 +272,9 @@ export function processArgv(command: string): string[] {
 
 /** The conversation a Claude command line names (--resume, --session-id, or a fork's own --session-id);
  *  null when it names none or can't be parsed as one. */
-export function claudeCommandSessionToken(command: string): string | null {
-  return claudeSessionToken(tokens(command).slice(1));
+export function claudeCommandSessionToken(command: string | ProcessCommand): string | null {
+  const row = typeof command === "string" ? { command } : command;
+  return claudeSessionToken(claudeProcessArgs(row), claudeExactArgv(row) !== null);
 }
 
 /** The conversation a Codex command line resumes: its token, null for a resume naming none, undefined
@@ -269,7 +289,7 @@ export function codexProcessResumeToken(row: Pick<NativeProcessRow, "argv"> & Pa
   return argv ? codexConversationToken(argv.slice(1), "resume", true) : undefined;
 }
 
-function validCodexArgv(row: Pick<NativeProcessRow, "argv"> & Partial<NativeProcessRow>): row is { argv: string[] } {
+function validNativeArgv(row: Pick<NativeProcessRow, "argv"> & Partial<NativeProcessRow>): row is { argv: string[] } {
   let bytes = 0;
   return Array.isArray(row.argv) && row.argv.length > 0 && row.argv.length <= 4096
     && typeof row.argv[0] === "string" && row.argv[0].length > 0
@@ -283,9 +303,9 @@ export function codexProcessArgv(row: Pick<NativeProcessRow, "argv"> & Partial<N
     const argv = parseWindowsCommandLine(row.command);
     const normalize = (value: string) => value.replace(/\//g, "\\").toLowerCase();
     return argv[0] && normalize(argv[0]) === normalize(row.executablePath)
-      && windowsExecutableName(argv[0]) === "codex" && validCodexArgv({ argv }) ? argv : null;
+      && windowsExecutableName(argv[0]) === "codex" && validNativeArgv({ argv }) ? argv : null;
   }
-  return validCodexArgv(row) && executableName(row.argv[0]!) === "codex" ? row.argv : null;
+  return validNativeArgv(row) && executableName(row.argv[0]!) === "codex" ? row.argv : null;
 }
 
 type ClaudeArgvIds = { resume: string | null; "session-id": string | null };
@@ -374,17 +394,21 @@ function claudeRestrictionValueEnd(args: string[], index: number): number | null
 // (resumedClaudeArguments, from managedRestoreReadRules). Read the same way by both selectors; none names a conversation.
 // Only OpenRig's exact form is read: `Read(/` and an absolute path in OpenRig's escaping, where every `\ * ? [ ] ( ) ! { }`
 // of the path is backslash-escaped and only OpenRig's own `*` wildcards stay bare, closed by the first unescaped `)`.
+// #4806: the same continuation also adds its roster Edit rule. Only that exact suffix and a literal absolute directory
+// are read; other Edit rules stay unproved. This changes option consumption, never the identity or process checks.
 // `ps` drops argument boundaries, so a path with a space spans tokens; a token inside a grant that opens with `-` leaves
-// it unread, so no text there can pass for an identity option. Any other rule (Bash, relative, another tool, unescaped)
+// it unread, so no text there can pass for an identity option. Any other rule (Bash, relative, other Edit targets, unescaped)
 // and a bare tool name stay no proof. Returns the index of the last value; null when a value is missing or isn't
 // OpenRig's form; undefined when the argument isn't `--allowedTools`.
 const OPENRIG_READ_GRANT = /^Read\(\/\/(?:\\[\\*?[\]()!{}]|[^\\?[\]()!{}])*\)$/;
+const OPENRIG_ROSTER_GRANT = /^Edit\(\/(?:\/|[A-Za-z]:\/)(?:(?:\\[\\*?[\]()!{}]|[^\\*?[\]()!{}])*\/)?rosters\/\*\.json\)$/;
+const openrigOwnGrant = (value: string): boolean => OPENRIG_READ_GRANT.test(value) || OPENRIG_ROSTER_GRANT.test(value);
 const closesGrant = (token: string): boolean => token.endsWith(")") && (token.slice(0, -1).match(/\\*$/)![0].length % 2 === 0);
 
-function claudeOwnReadGrantsEnd(args: string[], index: number): number | null | undefined {
+function claudeOwnGrantsEnd(args: string[], index: number): number | null | undefined {
   const match = args[index]!.match(/^(?:--allowedTools|--allowed-tools)(?:=([\s\S]*))?$/);
   if (!match) return undefined;
-  if (match[1] !== undefined) return OPENRIG_READ_GRANT.test(match[1]) ? index : null;
+  if (match[1] !== undefined) return openrigOwnGrant(match[1]) ? index : null;
   let end = index;
   while (end + 1 < args.length && !args[end + 1]!.startsWith("-")) {
     let last = end + 1;
@@ -392,7 +416,7 @@ function claudeOwnReadGrantsEnd(args: string[], index: number): number | null | 
       last += 1;
       if (last >= args.length || args[last]!.startsWith("-")) return null;
     }
-    if (!OPENRIG_READ_GRANT.test(args.slice(end + 1, last + 1).join(" "))) return null;
+    if (!openrigOwnGrant(args.slice(end + 1, last + 1).join(" "))) return null;
     end = last;
   }
   return end > index ? end : null;
@@ -413,32 +437,78 @@ function claudeArgvIdentity(ids: ClaudeArgvIds, fork: boolean): string | null | 
 // execs the binary may also add --allow-dangerously-skip-permissions and repeat argv[0] as a positional token; neither
 // names a conversation, so both parsers skip them (claudeWrapperToken).
 const CLAUDE_SWITCH_FLAGS: ReadonlySet<string> = new Set([
-  "--chrome", "--no-chrome", "--allow-dangerously-skip-permissions",
+  "--chrome", "--no-chrome", "--allow-dangerously-skip-permissions", "--verbose",
 ]);
+
+// Claude 2.1.330 --help: exact OS argv preserves value boundaries, so launch-only values are opaque.
+// Keep flattened ps text on the existing readers below. Conversation selectors (continue/from-pr/cloud/teleport)
+// are deliberately absent: consuming their values would not establish which conversation they selected.
+const CLAUDE_EXACT_VALUE_FLAGS = new Map<string, "one" | "optional" | "many">([
+  ...["--agent", "--agents", "--append-system-prompt", "--autocompact", "--debug-file", "--effort",
+    "--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd", "--model",
+    "-n", "--name", "--output-format", "--permission-mode", "--permission-prompts", "--plugin-dir", "--plugin-url",
+    "--remote-control-session-name-prefix", "--setting-sources", "--settings", "--system-prompt",
+    "--system-prompt-snapshot", "--advisor", "--append-system-prompt-file"].map(flag => [flag, "one"] as const),
+  ...["-d", "--debug", "--prompt-suggestions", "--remote-control", "-w", "--worktree"].map(flag => [flag, "optional"] as const),
+  ...["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools",
+    "--file", "--mcp-config", "--tools"].map(flag => [flag, "many"] as const),
+]);
+// Background dispatch (--bg/--background) can copy a running resume into a new ID; it is not identity-neutral.
+const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
+  "--ax-screen-reader", "--bare", "--brief", "--desktop", "--disable-slash-commands",
+  "--exclude-dynamic-system-prompt-sections", "--forward-subagent-text", "--ide", "--include-hook-events",
+  "--include-partial-messages", "--no-session-persistence", "-p", "--print", "--replay-user-messages",
+  "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
+]);
+
+/** Shared exact-argv option boundaries; required values remain opaque even when they look like options. */
+export function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
+  const arg = args[index]!, flag = arg.split("=", 1)[0]!;
+  if (CLAUDE_EXACT_SWITCH_FLAGS.has(arg)) return index;
+  const arity = CLAUDE_EXACT_VALUE_FLAGS.get(flag);
+  if (!arity) return undefined;
+  const inline = arg.includes("=");
+  if (arity === "optional") return !inline && args[index + 1] !== undefined && !args[index + 1]!.startsWith("-") ? index + 1 : index;
+  // A required value is one argument even when it starts with a dash (for example a literal system prompt).
+  if (!inline && args[index + 1] === undefined) return null;
+  let end = inline ? index : index + 1;
+  if (arity === "many") while (args[end + 1] !== undefined && !args[end + 1]!.startsWith("-")) end += 1;
+  return end;
+}
 
 function claudeWrapperToken(arg: string): boolean {
   return CLAUDE_SWITCH_FLAGS.has(arg) || (!arg.startsWith("-") && claudeExecutable(arg));
 }
 
-function claudeSessionToken(args: string[]): string | null {
-  const parsed = claudeArgvIds(args);
+function claudeSessionToken(args: string[], exact = false): string | null {
+  const parsed = claudeArgvIds(args, exact);
   return parsed ? claudeArgvIdentity(parsed.ids, parsed.fork) ?? null : null;
 }
 
 /** #3044: the conversation a Claude fork launch forked from: the `--resume` of a command line that also carries
  *  `--fork-session` and the fork's own `--session-id`, read by the same parser as its identity; null when it is no
  *  fork the identity proof accepts or can't be parsed. */
-export function claudeCommandForkParent(command: string): string | null {
-  const parsed = claudeArgvIds(tokens(command).slice(1));
+export function claudeCommandForkParent(command: string | ProcessCommand): string | null {
+  const row = typeof command === "string" ? { command } : command;
+  const parsed = claudeArgvIds(claudeProcessArgs(row), claudeExactArgv(row) !== null);
   return parsed?.fork && parsed.ids["session-id"] !== null ? parsed.ids.resume : null;
 }
 
-function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | null {
+// A prompt is one trailing OS argument, optionally after --. Flattened ps text cannot establish that boundary.
+function trailingClaudePrompt(args: string[], index: number, exact: boolean): boolean {
+  return exact && ((index === args.length - 1 && !args[index]!.startsWith("-"))
+    || (args[index] === "--" && index === args.length - 2));
+}
+
+function claudeArgvIds(args: string[], exact = false): { ids: ClaudeArgvIds; fork: boolean } | null {
   const ids: ClaudeArgvIds = { resume: null, "session-id": null };
   let fork = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (index === 0 && /^\(\d+\.\d+\.\d+[^)]*\)$/.test(arg)) continue;
+    const exactEnd = exact ? claudeExactOptionEnd(args, index) : undefined;
+    if (exactEnd === null) return null;
+    if (exactEnd !== undefined) { index = exactEnd; continue; }
     if (arg === "--settings" || arg === "--advisor") {
       const value = args[++index];
       if (!value || value.startsWith("-")) return null;
@@ -469,12 +539,15 @@ function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | 
     const restrictionEnd = claudeRestrictionValueEnd(args, index);
     if (restrictionEnd === null) return null;
     if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
-    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    const grantsEnd = claudeOwnGrantsEnd(args, index);
     if (grantsEnd === null) return null;
     if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
-    if (!identity) return null; // Unknown argv is not positive identity proof.
+    if (!identity) {
+      if (trailingClaudePrompt(args, index, exact)) break;
+      return null; // Unknown options or unbounded positional text prove nothing.
+    }
     const kind = identity[1] as keyof ClaudeArgvIds;
     const value = identity[2] ?? args[++index];
     if (ids[kind] !== null || !value || value.startsWith("-")) return null;
@@ -486,13 +559,16 @@ function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | 
 // Delivery-only reading of a Claude argv. Like the strict selector, it accepts
 // launch-only --settings. null: the argv parsed and names no session.
 // "unparsed": an argument was not recognised, so the argv proves nothing.
-function claudeSessionIdentity(args: string[]): string | null | { unparsed: true } {
+function claudeSessionIdentity(args: string[], exact = false): string | null | { unparsed: true } {
   const unparsed = { unparsed: true } as const;
   const ids: ClaudeArgvIds = { resume: null, "session-id": null };
   let fork = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (index === 0 && /^\(\d+\.\d+\.\d+[^)]*\)$/.test(arg)) continue;
+    const exactEnd = exact ? claudeExactOptionEnd(args, index) : undefined;
+    if (exactEnd === null) return unparsed;
+    if (exactEnd !== undefined) { index = exactEnd; continue; }
     if (["--permission-mode", "--model", "--name", "--settings", "--effort", "--advisor"].includes(arg)) {
       const value = args[++index];
       if (!value || value.startsWith("-")) return unparsed;
@@ -522,12 +598,15 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
     const restrictionEnd = claudeRestrictionValueEnd(args, index);
     if (restrictionEnd === null) return unparsed;
     if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
-    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    const grantsEnd = claudeOwnGrantsEnd(args, index);
     if (grantsEnd === null) return unparsed;
     if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
-    if (!identity) return unparsed; // Unknown argv is not positive identity proof.
+    if (!identity) {
+      if (trailingClaudePrompt(args, index, exact)) break;
+      return unparsed;
+    }
     const kind = identity[1] as keyof ClaudeArgvIds;
     const value = identity[2] ?? args[++index];
     if (ids[kind] !== null || !value || value.startsWith("-")) return unparsed;
@@ -573,10 +652,10 @@ export function unwitnessedClaudeRow(row: NativeProcessRow): boolean {
 function directClaudeChildren(parent: NativeProcessRow, processes: NativeProcessRow[], byPid: Map<number, NativeProcessRow>): Map<string, NativeProcessRow> {
   const children = new Map<string, NativeProcessRow>();
   if (parent.pgid === undefined) return children;
-  const isShell = (row: NativeProcessRow) => isShellForeground(executableName(tokens(row.command)[0]?.replace(/^-/, "") ?? ""));
+  const isShell = (row: NativeProcessRow) => isShellForeground(executableName(firstToken(row.command).replace(/^-/, "")));
   for (const row of processes) {
     if (row === parent || row.pgid !== parent.pgid || !witnessedClaudeRow(row)) continue;
-    const identity = claudeSessionIdentity(tokens(row.command).slice(1));
+    const identity = claudeSessionIdentity(claudeProcessArgs(row), claudeExactArgv(row) !== null);
     if (typeof identity !== "string") continue;
     const seen = new Set<number>();
     let current = byPid.get(row.ppid);
@@ -637,7 +716,7 @@ export function findExactNativeResumeProcess(
     if (visited.has(pid)) continue;
     visited.add(pid);
     const process = byPid.get(pid);
-    if (process && commandUsesExpectedToken(process.command, runtime, expectedToken)) {
+    if (process && commandUsesExpectedToken(process, runtime, expectedToken)) {
       const deeper = directClaudeChildren(process, processes, byPid);
       const exact = deeper.get(expectedToken);
       // A deeper runtime naming the token is the proof process, returned directly so
@@ -655,7 +734,7 @@ export function findExactNativeResumeProcess(
     // #1077: a recorded rotation, as a separate clause. Only a process that does not name the stored
     // token reaches it (the clause above returns or refuses every one that does), and it is
     // accepted only as the launch-observed process with no Claude runtime beneath it.
-    if (process && rotationProcess(process, rotation) && commandUsesExpectedToken(process.command, runtime, rotation!.token)
+    if (process && rotationProcess(process, rotation) && commandUsesExpectedToken(process, runtime, rotation!.token)
       && !claudeBeneath(process, byParent)) return process;
     for (const child of byParent.get(pid) ?? []) queue.push(child.pid);
   }
@@ -685,10 +764,10 @@ function claudeBeneath(top: NativeProcessRow, byParent: Map<number, NativeProces
  *  package's cli.js/cli.mjs. Node's own options are not parsed, so none can hide the script. */
 function mayBeClaudeRuntime(row: NativeProcessRow): boolean {
   if (claudeProcess(row)) return true;
-  const [argv0 = "", ...args] = tokens(row.command);
+  const argv0 = firstToken(row.command);
   if (claudeExecutable(argv0)) return true;
   return executableName(argv0) === "node"
-    && args.some(arg => claudeExecutable(arg) || /\/@anthropic-ai\/claude-code\/cli\.m?js$/.test(arg));
+    && tokens(row.command).slice(1).some(arg => claudeExecutable(arg) || /\/@anthropic-ai\/claude-code\/cli\.m?js$/.test(arg));
 }
 
 /** The same OS observation serves menu input, restore proof and periodic identity.
@@ -698,34 +777,61 @@ export async function listNativeProcesses(options: { claudeLaunchPaths?: boolean
 }
 
 /** The same listing, but a failed enumeration rejects instead of reading as an empty table. A caller that shares or
- *  reuses one listing needs this: an empty array is a legitimate success, so it cannot also mean "failed". */
-export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string } = {}): Promise<NativeProcessRow[]> {
+ *  reuses one listing needs this: an empty array is a legitimate success, so it cannot also mean "failed".
+ *  `fresh` begins a new OS read instead of joining a table sample that started before this call. */
+export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string; fresh?: boolean } = {}): Promise<NativeProcessRow[]> {
   if (process.platform === "win32") return readWindowsProcessesStrict();
-  // Copies: the table is shared with concurrent readers, and executable paths are added below.
-  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes", readProcessTable)).map((row) => ({ ...row }));
+  const rows = await runAsyncSite("codex.runtime.list_processes",
+    options.fresh ? () => readProcessTableCensusNow().then(census => census.rows) : readProcessTable);
+  return enrichNativeProcesses(rows, options);
+}
+
+/** A fresh read for previews that need to distinguish omitted processes from an empty observation. */
+export async function listNativeProcessCensus() {
+  const census = await runAsyncSite("codex.runtime.list_processes", readProcessTableCensusNow);
+  if (process.platform === "win32") return census;
+  // A foreground Codex binary can be a child of its npm launcher. Include only those possible
+  // parents in the existing batched reads, so both samples cover the launcher's identity too.
+  const codexParents = new Set(census.rows.filter(row => row.executableName === "codex" && row.pgid && row.pgid > 0 && row.pgid === row.tpgid)
+    .map(row => row.ppid));
+  return { ...census, rows: await enrichNativeProcesses(census.rows, {}, codexParents) };
+}
+
+async function enrichNativeProcesses(
+  sampledRows: NativeProcessRow[],
+  options: { claudeLaunchPaths?: boolean; frozenExecutable?: string },
+  codexParents?: ReadonlySet<number>,
+): Promise<NativeProcessRow[]> {
+  // Copies: the table can be shared with concurrent readers, and executable paths are added below.
+  const rows = sampledRows.map(row => ({ ...row }));
   // `claudeLaunchPaths`: the caller is proving a launch through a `#!` script, which needs the OS path of the
   // foreground path-named Claude too. `frozenExecutable`: the caller is proving a launch that froze that file (the
   // installer's symlink resolved to its versioned file), which needs the path only of a path-named Claude whose
   // argv[0] isn't already the file; an exact launch is proved without it, and a helper timeout can't change its
   // fingerprint. Every other listing skips that read (on macOS it starts a helper process).
-  const candidates = rows.filter(row => needsClaudeExecutablePath(row) || (mayBeClaudeAfterScript(row) && (options.claudeLaunchPaths === true
-    || (!!options.frozenExecutable && tokens(row.command)[0] !== options.frozenExecutable))));
+  const candidates = rows.filter(row => (row.executableName === "MainThread" && codexParents?.has(row.pid))
+    || needsClaudeExecutablePath(row) || (mayBeClaudeAfterScript(row) && (options.claudeLaunchPaths === true
+    || (!!options.frozenExecutable && firstToken(row.command) !== options.frozenExecutable))));
   if (candidates.length > 0) {
     const paths = await readNativeExecutablePaths(candidates.map(row => row.pid));
     for (const row of candidates) row.executablePath = paths.get(row.pid);
   }
   // Linux argv was captured with this same /proc table sample; never read real /proc
   // again after a caller has selected a fixture or alternate process-table root.
-  // Only foreground rows can be selected below. Skip macOS helper reads for
-  // background Codex processes; every foreground seat still gets fresh argv.
-  const codexCandidates = process.platform === "darwin"
-    ? rows.filter(row => row.executableName === "codex" && row.pgid !== undefined && row.pgid > 0 && row.pgid === row.tpgid)
+  // Only foreground rows can be selected below. Read their argument boundaries in the existing macOS batch;
+  // Claude's positional prompt cannot be reconstructed from ps text. Background processes need no helper read.
+  const argumentCandidates = process.platform === "darwin"
+    ? rows.filter(row => (row.executableName === "codex" || mayBeClaudeRuntime(row)
+      || (row.executableName === "node" && codexParents?.has(row.pid)))
+      && row.pgid !== undefined && row.pgid > 0 && row.pgid === row.tpgid)
+      // Preserve Codex's place in the bounded reader when adding Claude candidates.
+      .sort((a, b) => Number(b.executableName === "codex") - Number(a.executableName === "codex"))
     : [];
-  if (codexCandidates.length > 0) {
+  if (argumentCandidates.length > 0) {
     // A failed or timed-out helper read loses argv evidence, not the process table.
     // The foreground Codex still participates in delivery's uniqueness check.
-    const argumentsByPid = await readNativeProcessArguments(codexCandidates.map(row => row.pid)).catch(() => new Map<number, string[]>());
-    for (const row of codexCandidates) row.argv = argumentsByPid.get(row.pid) ?? null;
+    const argumentsByPid = await readNativeProcessArguments(argumentCandidates.map(row => row.pid)).catch(() => new Map<number, string[]>());
+    for (const row of argumentCandidates) row.argv = argumentsByPid.get(row.pid) ?? null;
   }
   return rows;
 }
@@ -754,7 +860,23 @@ function rotationProcess(row: NativeProcessRow, rotation: ClaudeResumeRotation |
 }
 
 /** `afterScript`: found by the script-launch or symlink rule, not the exact-path match; its first proof must be pinned. */
-export type NativeProcessObservation = { panePid: number; paneStartedAt?: string; process: NativeProcessRow; fingerprint: string; afterScript?: true };
+export type NativeProcessObservation = { panePid: number; paneStartedAt?: string; process: NativeProcessRow; fingerprint: string; evidence?: NativeProcessEvidence; afterScript?: true };
+
+/** Stable process identity and separately readable argument boundaries. The existing fingerprint
+ * remains the complete snapshot for callers that require byte-for-byte observation equality. */
+export type NativeProcessEvidence = { fingerprint: string; argv?: readonly (string | null)[] };
+export function nativeProcessEvidence(observation: NativeProcessObservation): NativeProcessEvidence {
+  return observation.evidence ?? { fingerprint: observation.fingerprint };
+}
+
+/** Missing arguments do not prove replacement. Retain every known boundary when pinning a launch,
+ * so an unreadable later sample cannot erase evidence against a different readable one. */
+export function mergeNativeProcessEvidence(first: NativeProcessEvidence, second: NativeProcessEvidence): NativeProcessEvidence | null {
+  if (first.fingerprint !== second.fingerprint || first.argv?.some((value, i) =>
+    value !== null && second.argv?.[i] != null && value !== second.argv[i])) return null;
+  return { fingerprint: first.fingerprint,
+    argv: first.argv?.map((value, i) => value ?? second.argv?.[i] ?? null) ?? second.argv };
+}
 export type CodexProcessObservation = NativeProcessObservation;
 
 /** The process still running the frozen `#!` script: the kernel starts it as `<interpreter> [one shebang option] <script>
@@ -766,7 +888,7 @@ function runsFrozenScript(row: NativeProcessRow, selectedExecutable: string): bo
 
 /** A process whose argv[0] is an absolute path named `claude` and whose OS executable path is exactly the frozen file. */
 function runsFrozenFile(row: NativeProcessRow, selectedExecutable: string): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   const path = row.executablePath;
   return !!path && path === selectedExecutable && path.startsWith("/") && !path.split("/").some(part => part === "." || part === "..")
     && argv0.startsWith("/") && executableName(argv0) === "claude";
@@ -799,12 +921,30 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     if (byPid.size !== rows.length || !root.startedAt) return [];
     // A partially readable process in this pane's tree may be another receiver.
     // Keep its observed PID/parent, and refuse uniqueness rather than drop it.
+    const ended: Set<number>[] = [];
     for (const candidate of rows.filter(row => row.identityReadable === false)) {
       const seen = new Set<number>();
       let current: NativeProcessRow | undefined = candidate;
+      let ordered = true;
       while (current && !seen.has(current.pid)) {
-        if (current.pid === panePid) return [];
-        seen.add(current.pid); current = byPid.get(current.ppid);
+        if (current.pid === panePid) {
+          // One with the runtime's own name, or no name, may have been the receiver below its launcher. One without a
+          // start time can hide that a live process below it belongs to this pane.
+          if (!candidate.ended || !candidate.executableName
+            || windowsExecutableName(candidate.executableName) === (runtime === "claude-code" ? "claude" : "codex")
+            || !Number.isFinite(Date.parse(candidate.startedAt ?? ""))) return [];
+          // Windows reuses PIDs. An ended one is placed only in creation order: every parent up to the pane started
+          // before its child, and nothing naming it as parent started before it. Otherwise the walk below can't place
+          // a process that may be another receiver here.
+          if (!ordered || rows.some(row => row.ppid === candidate.pid && Date.parse(candidate.startedAt!) > Date.parse(row.startedAt ?? ""))) return [];
+          // The pane's own process counts too: the agent can be it.
+          ended.push(seen.add(current.pid));
+          break;
+        }
+        seen.add(current.pid);
+        const parent = byPid.get(current.ppid);
+        ordered &&= !(Date.parse(parent?.startedAt ?? "") > Date.parse(current.startedAt ?? ""));
+        current = parent;
       }
     }
     // A unique native child rooted in this pane is the Windows occupancy proof.
@@ -836,12 +976,14 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
       let current: NativeProcessRow | undefined = row;
       while (current?.platform === "win32" && current.startedAt && !visited.has(current.pid)) {
         visited.add(current.pid); chain.push(current);
-        if (current.pid === panePid) { matches.push({ panePid, process: row, fingerprint: JSON.stringify(chain) }); break; }
+        if (current.pid === panePid) { matches.push({ panePid, paneStartedAt: root.startedAt, process: row, fingerprint: JSON.stringify(chain) }); break; }
         const parent = byPid.get(current.ppid);
         if (!parent?.startedAt || Date.parse(parent.startedAt) > Date.parse(current.startedAt)) break;
         current = parent;
       }
     }
+    // An ended process is out of the question only as a tool of the agent found: anything else may have been the receiver.
+    if (ended.some(chain => !matches.some(match => chain.has(match.process.pid)))) return [];
     return matches;
   }
   if (byPid.size !== rows.length || !root?.startedAt || !root.tpgid || root.tpgid <= 0) return [];
@@ -856,7 +998,7 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     if (runtime === "claude-code" ? !claudeRow(row) : osExecutable !== executable) continue;
     // OS-named Codex with unreadable argv still competes for the foreground.
     // A readable argv[0] naming a different executable is positive contrary evidence.
-    if (runtime === "codex" && validCodexArgv(row) && !codexProcessArgv(row)) return [];
+    if (runtime === "codex" && validNativeArgv(row) && !codexProcessArgv(row)) return [];
     const chain: NativeProcessRow[] = [];
     const visited = new Set<number>();
     let current: NativeProcessRow | undefined = row;
@@ -869,10 +1011,14 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     }
     if (runtime === "codex" && !belongsToPane) return [];
   }
-  return matches.map(({ process, chain }) => ({ panePid, paneStartedAt: chain.at(-1)?.startedAt, process,
-    fingerprint: JSON.stringify(chain.map(row => runtime === "codex"
-      ? [row.pid, row.ppid, row.startedAt, row.pgid, row.tpgid, row.executableName, row.command, row.executablePath, row.argv]
-      : [row.pid, row.ppid, row.startedAt, row.pgid, row.tpgid, row.executableName, row.command, row.executablePath])) }));
+  return matches.map(({ process, chain }) => {
+    const identity = chain.map(row =>
+      [row.pid, row.ppid, row.startedAt, row.pgid, row.tpgid, row.executableName, row.command, row.executablePath]);
+    return { panePid, paneStartedAt: chain.at(-1)?.startedAt, process,
+      fingerprint: JSON.stringify(identity.map((row, i) => [...row, chain[i]!.argv])),
+      ...(runtime === "claude-code" ? { evidence: { fingerprint: JSON.stringify(identity),
+        argv: chain.map(row => validNativeArgv(row) ? JSON.stringify(row.argv) : null) } } : {}) };
+  });
 }
 
 function selectNativeProcess(rows: NativeProcessRow[], panePid: number, expectedToken?: string | null, requireResume = false, runtime: NativeRuntime = "codex", selectedExecutable?: string, rotation?: ClaudeResumeRotation | null, scriptLaunch?: boolean, requireArgv = false, selectedScript?: string): NativeProcessObservation | null {
@@ -885,7 +1031,7 @@ function selectNativeProcess(rows: NativeProcessRow[], panePid: number, expected
   const argv = rowArgv(process);
   if (runtime === "claude-code") {
     if (!expectedToken) return null;
-    const launched = claudeSessionToken(claudeProcessArgs(process));
+    const launched = claudeCommandSessionToken(process);
     if (launched !== expectedToken && !(launched === rotation?.token && rotationProcess(process, rotation))) return null;
   } else {
     // Every link that names a conversation must name the expected one, and
@@ -955,7 +1101,7 @@ export function explainNativeRejection(rows: NativeProcessRow[], panePid: number
   const { process } = chain[0]!;
   if (runtime === "claude-code") {
     if (!expectedToken) return { kind: "no_recorded_conversation" };
-    const launched = claudeSessionToken(claudeProcessArgs(process));
+    const launched = claudeCommandSessionToken(process);
     if (launched === expectedToken) return { kind: "passes" };
     if (launched === null) return { kind: "names_no_conversation" };
     if (launched === rotation?.token) return rotationProcess(process, rotation) ? { kind: "passes" } : { kind: "rotation_process_mismatch", conversation: launched };
@@ -1025,8 +1171,20 @@ export function nativeProcessIdentityChanged(previous: NativeProcessObservation,
   return current !== null && current.process.pid !== previous.process.pid;
 }
 
+/** Which Windows pane labels a Claude check accepts besides `claude`. By default (resume): `node`, and a shell or tool
+ *  label with Claude on the pane's console. "startup": `node` needs the console too. "exact": no shell or tool label. */
+type ClaudeLabelRule = "startup" | "exact";
+
+/** The Windows console proof of the Claude and Codex rules alike: the pane's console lists the selected process. A
+ *  console that can't be read proves nothing. */
+async function onPaneConsole(consoleProcesses: typeof readWindowsConsoleProcesses | undefined, panePid: number,
+  selected: NativeProcessObservation): Promise<boolean> {
+  return (await (consoleProcesses ?? readWindowsConsoleProcesses)(panePid))?.includes(selected.process.pid) ?? false;
+}
+
 async function observeNativePaneProcess(input: {
   target: string;
+  labelRule?: ClaudeLabelRule;
   tmux: { getPanePid(target: string): Promise<number | null>; getPaneCommand?(target: string): Promise<string | null> };
   listProcesses?: NativeProcessLister;
   consoleProcesses?: typeof readWindowsConsoleProcesses;
@@ -1044,23 +1202,29 @@ async function observeNativePaneProcess(input: {
   /** The recorded rotation into `expectedToken` (`claudeResumeRotation`, `codexResumeRotation`). Its process
    *  may name the rotation's token instead of `expectedToken`. */
   rotation?: ClaudeResumeRotation | null;
-}, runtime: NativeRuntime): Promise<NativeProcessObservation | null> {
+}, runtime: NativeRuntime, select = (rows: NativeProcessRow[], pid: number) => selectNativeProcess(rows, pid, input.expectedToken,
+  input.requireResume, runtime, input.selectedExecutable, input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript)): Promise<NativeProcessObservation | null> {
   try {
     const pid = await input.tmux.getPanePid(input.target);
     if (!pid) return null;
     const rows = await (input.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: input.scriptLaunch === true, frozenExecutable: input.selectedExecutable })))();
-    const selected = selectNativeProcess(rows, pid, input.expectedToken, input.requireResume, runtime, input.selectedExecutable,
-      input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript);
+    const selected = select(rows, pid);
     if (rows.find(row => row.pid === pid)?.platform === "win32") {
+      if (runtime === "claude-code") {
+        const label = windowsClaudePaneLabel(await input.tmux.getPaneCommand?.(input.target));
+        if (!label || !selected || (label === "child" && input.labelRule === "exact")) return null;
+        if (label === "claude" || (label === "node" && input.labelRule !== "startup")) return selected;
+        return await onPaneConsole(input.consoleProcesses, pid, selected) ? selected : null;
+      }
       const foreground = windowsExecutableName(await input.tmux.getPaneCommand?.(input.target) ?? "");
       // The npm launcher can remain the psmux foreground while its native Codex
       // child owns the console. selectNativeProcess still proves the exact chain;
       // an arbitrary Node pane is not sufficient runtime identity.
-      if (!(runtime === "claude-code" ? ["claude", "node"] : ["codex", "codex-code-mode-host", "node"]).includes(foreground)) {
+      if (!["codex", "codex-code-mode-host", "node"].includes(foreground)) {
         // psmux may report an MCP descendant (node_repl, StudioMCP) instead
         // of the console receiver. Require kernel console membership as well
         // as the unique, exact Codex ancestry; never accept its name alone.
-        if (runtime !== "codex" || !selected || !(await (input.consoleProcesses ?? readWindowsConsoleProcesses)(pid))?.includes(selected.process.pid)) return null;
+        if (runtime !== "codex" || !selected || !await onPaneConsole(input.consoleProcesses, pid, selected)) return null;
       }
     }
     return selected;
@@ -1069,6 +1233,30 @@ async function observeNativePaneProcess(input: {
 
 export async function observeCodexPaneProcess(input: Parameters<typeof observeNativePaneProcess>[0]): Promise<CodexProcessObservation | null> {
   return observeNativePaneProcess(input, "codex");
+}
+
+/** Windows: the Codex that reads a pane's console. It is the outermost link of the one Codex chain
+ *  `observeCodexPaneProcess` selects, with no conversation proof: a Codex the reader runs as a tool is below it. */
+export async function observeCodexConsoleReader(input: Pick<Parameters<typeof observeNativePaneProcess>[0],
+  "target" | "tmux" | "listProcesses" | "consoleProcesses">): Promise<CodexProcessObservation | null> {
+  return observeNativePaneProcess(input, "codex", (rows, pid) => {
+    const chain = launcherChain(nativeProcessCandidates(rows, pid, "codex"), rows) ?? [];
+    const byPid = new Map(rows.map(row => [row.pid, row]));
+    const links = new Set(chain.map(link => link.process.pid));
+    // The link with no other link above it, up to the pane. launcherChain's order also counts the processes above the
+    // pane, so a pane's own Codex would sort below its tool.
+    return chain.find(link => {
+      const seen = new Set([link.process.pid]);
+      for (let current = link.process; current.pid !== pid;) {
+        const parent = byPid.get(current.ppid);
+        if (!parent || seen.has(parent.pid)) return true;
+        if (links.has(parent.pid)) return false;
+        seen.add(parent.pid);
+        current = parent;
+      }
+      return true;
+    }) ?? null;
+  });
 }
 
 /** A single foreground Codex chain that explicitly forks the requested parent.
@@ -1136,7 +1324,7 @@ export async function claudeHookFromLaunchedProcess(input: {
         return current.startedAt && current.startedAt === launched.process.startedAt
           ? { pid: current.pid, startedAt: current.startedAt } : null;
       }
-      if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) return null;
+      if (isClaudeRow(current)) return null;
     }
     return null;
   } catch { return null; }
@@ -1194,11 +1382,39 @@ export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLa
     const parent = byPid.get(current.ppid);
     if (!parent) return undefined;
     current = parent;
-    if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
+    if (isClaudeRow(current)) {
       return current.startedAt ? { pid: current.pid, startedAt: current.startedAt } : undefined;
     }
   }
   return undefined;
+}
+
+/** Whether a process table row is a Claude: its command's executable is Claude's, or its executable name says claude. One
+ *  rule for every walk that looks for the Claude above a hook. */
+export function isClaudeRow(row: Pick<NativeProcessRow, "command" | "executableName">): boolean {
+  return claudeExecutable(tokens(row.command)[0] ?? "") || /claude/i.test(row.executableName ?? "");
+}
+
+/** Whether a hook's process ran outside the seat's terminal: its parents, walked from the hook's own process, pass the
+ *  Claude that ran it and then end at init without passing the seat's pane process. True only when all of that is read
+ *  positively; false when the pane process is among them; null when it can't be told. A row the table holds under the
+ *  hook's pid isn't proof it's the hook: a launch wrapper that starts Claude in its own PID namespace reports a pid that,
+ *  on the host, names an unrelated process (often a kernel thread). So a chain with no Claude in it is unknown, as are a
+ *  missing pid or parent and a walk that runs long. */
+export function hookOutsidePane(rows: NativeProcessRow[], hookPid: number, panePid: number): boolean | null {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  let current = byPid.get(hookPid);
+  if (!current) return null;
+  let claude = false;
+  for (let hop = 0; hop < 64; hop++) {
+    if (current.pid === panePid) return false;
+    claude ||= isClaudeRow(current);
+    if (current.ppid <= 1) return claude ? true : null;
+    const parent = byPid.get(current.ppid);
+    if (!parent) return null;
+    current = parent;
+  }
+  return null;
 }
 
 /** #1077 — the launch path's own record of the process it started to resume `token`: the pane's one
@@ -1208,11 +1424,25 @@ export async function observeClaudeResumeLaunch(input: {
   target: string;
   tmux: { getPanePid(target: string): Promise<number | null> };
   listProcesses?: NativeProcessLister;
+  consoleProcesses?: typeof readWindowsConsoleProcesses;
   token: string;
 }): Promise<ClaudeLaunchedProcess | null> {
   const native = await verifyClaudePaneProcess({ target: input.target, tmux: input.tmux, listProcesses: input.listProcesses,
-    expectedToken: input.token });
+    consoleProcesses: input.consoleProcesses, expectedToken: input.token });
   return native?.process.startedAt ? { pid: native.process.pid, startedAt: native.process.startedAt } : null;
+}
+
+/** A Windows console query can take 15 s to time out. The reader this returns asks no more after one slow failure (5 s or
+ *  more): the console then reads as unavailable. One per check, so the next check asks again. */
+export function latchingConsoleReader(): typeof readWindowsConsoleProcesses {
+  let timedOut = false;
+  return async (pid) => {
+    if (timedOut) return null;
+    const started = Date.now();
+    const members = await readWindowsConsoleProcesses(pid).catch(() => null);
+    timedOut = members === null && Date.now() - started >= 5_000;
+    return members;
+  };
 }
 
 export async function observeClaudePaneProcess(input: Parameters<typeof observeNativePaneProcess>[0]): Promise<NativeProcessObservation | null> {
@@ -1223,7 +1453,9 @@ export async function verifyClaudePaneProcess(input: Parameters<typeof observeNa
   const first = await observeClaudePaneProcess(input);
   if (!first) return null;
   const second = await observeClaudePaneProcess(input);
-  return second?.fingerprint === first.fingerprint ? second : null;
+  const evidence = second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second));
+  // A later bracket (handover recovery) must retain arguments read before a missing second sample.
+  return second && evidence ? (second.evidence ? { ...second, evidence } : second) : null;
 }
 
 /** One foreground-runtime observation, without a conversation identity claim.
@@ -1243,13 +1475,29 @@ export async function verifyClaudePaneRuntime(input: Parameters<typeof observeCl
   const first = await observeClaudePaneRuntime(input);
   if (!first) return null;
   const second = await observeClaudePaneRuntime(input);
-  return second?.fingerprint === first.fingerprint ? second : null;
+  return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
+}
+
+/** The pane's two observations each found one Claude process, but not the same one: it was replaced while it was read.
+ *  Unlike an unreadable start time, this is evidence that a status line written before the read can't be the current
+ *  process's. */
+export class ClaudeProcessReplacedError extends Error {
+  constructor() {
+    super("the pane's Claude process was replaced between its two observations");
+    this.name = "ClaudeProcessReplacedError";
+  }
 }
 
 /** The `ps` start time (lstart, local time) of the one stable Claude foreground
- * process. This makes no claim about its conversation token. */
+ * process. This makes no claim about its conversation token. Null when it can't be read; rejects with
+ * ClaudeProcessReplacedError when the two observations found two different Claude processes. */
 export async function observeClaudePaneStartedAt(input: Parameters<typeof observeClaudePaneRuntime>[0]): Promise<string | null> {
-  return (await verifyClaudePaneRuntime(input))?.process.startedAt ?? null;
+  const first = await observeClaudePaneRuntime(input);
+  if (!first) return null;
+  const second = await observeClaudePaneRuntime(input);
+  if (!second) return null;
+  if (nativeProcessEvidence(first).fingerprint !== nativeProcessEvidence(second).fingerprint) throw new ClaudeProcessReplacedError();
+  return mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second.process.startedAt ?? null : null;
 }
 
 /** A launcher shim that spawns (rather than execs) Claude or Codex leaves several
@@ -1279,6 +1527,30 @@ function launcherChain(candidates: NativeProcessObservation[], rows: NativeProce
   // ancestor's identity is never read ahead of a deeper link's.
   const depth = new Map(candidates.map((candidate) => [candidate, ancestors(candidate).size]));
   return [...candidates].sort((a, b) => depth.get(b)! - depth.get(a)!);
+}
+
+/** Walk out from the verified receiver so a nested Codex cannot hide work under the outer runtime.
+ * Only known launchers may intervene between it and the pane shell. Count their other branches too. */
+export function retiringRuntimeChain(rows: NativeProcessRow[], observation: NativeProcessObservation, runtime: NativeRuntime,
+  isLauncher: (row: NativeProcessRow) => boolean): NativeProcessRow[] | null {
+  const { panePid, process } = observation;
+  const chain = runtime === "codex" ? launcherChain(nativeProcessCandidates(rows, panePid, runtime), rows) : [observation];
+  if (chain?.[0]?.process.pid !== process.pid) return null;
+  const outer = chain.at(-1)?.process;
+  if (!outer?.startedAt) return null;
+  const byPid = new Map(rows.map(row => [row.pid, row]));
+  const launch = [outer];
+  let top = outer;
+  while (top.pid !== panePid) {
+    const parent = byPid.get(top.ppid);
+    if (!parent || launch.includes(parent)) return null;
+    if (parent.pid === panePid && isShellForeground(executableName(parent.executableName ?? ""))
+      && isShellForeground(executableName(firstToken(parent.command).replace(/^-/, "")))) break;
+    if (!isLauncher(parent)) return null;
+    launch.push(parent);
+    top = parent;
+  }
+  return launch;
 }
 
 /** The pane's own shell when it owns the foreground with nothing else in its group, else null. A wrapper's label is
@@ -1351,6 +1623,22 @@ export async function verifyPaneIdleShell(input: {
   return first !== null && await sample() === first;
 }
 
+/** Whether the agent in the pane has exited to its shell, on positive evidence only: tmux names a shell as the pane's
+ *  foreground command, and `verifyPaneIdleShell` then finds the pane's own shell holding the foreground with nothing
+ *  else. Text typed there goes to the shell, which runs it as commands. False when either reading fails or anything
+ *  else is in front (an agent, or a shell running a job), so a caller's own rule decides those. tmux's reading comes
+ *  first, so a pane showing its agent costs no process listing. */
+export async function verifyAgentExitedToShell(input: {
+  target: string;
+  tmux: { getPaneCommand(target: string): Promise<string | null>; getPanePid(target: string): Promise<number | null> };
+  listProcesses?: NativeProcessLister;
+}): Promise<boolean> {
+  let command: string | null;
+  try { command = await input.tmux.getPaneCommand(input.target); } catch { return false; }
+  if (!command || !isShellForeground(command.trim())) return false;
+  return verifyPaneIdleShell(input);
+}
+
 /** Whether the bound pane holds nothing but its idle shell: `verifyPaneIdleShell`'s two matching samples, and in each
  *  the shell has no child process at all. A harness or any other job started from it, suspended or in the background in
  *  another process group, is a child, so it isn't empty. For ending a pane without --stop; delivery keeps the
@@ -1363,7 +1651,14 @@ export async function verifyPaneEmptyShell(input: {
   tmux: { getPanePid(target: string): Promise<number | null> };
   listProcesses?: NativeProcessLister;
   consoleProcesses?: typeof readWindowsConsoleProcesses;
+  /** The first sample as a caller's batch already read it (its pane pid and process listing), so a pane that isn't an
+   *  empty shell costs no read of its own. The second sample is always read anew. */
+  first?: { pid: number; rows: readonly NativeProcessRow[] | (() => readonly NativeProcessRow[] | Promise<readonly NativeProcessRow[]>) };
 }): Promise<boolean> {
+  const fingerprint = async (pid: number, rows: readonly NativeProcessRow[]): Promise<string | null> => {
+    const root = await observedIdleShellRoot(rows as NativeProcessRow[], pid, input.consoleProcesses);
+    return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+  };
   const sample = async (): Promise<string | null> => {
     try {
       const pid = await input.tmux.getPanePid(input.target);
@@ -1378,11 +1673,12 @@ export async function verifyPaneEmptyShell(input: {
           if (children && children.length > 0) throw new Error("the shell has a child process");
           return census.rows;
         });
-      const root = await observedIdleShellRoot(rows, pid, input.consoleProcesses);
-      return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+      return await fingerprint(pid, rows);
     } catch { return null; }
   };
-  const first = await sample();
+  const given = input.first;
+  const first = given ? await Promise.resolve(typeof given.rows === "function" ? given.rows() : given.rows)
+    .then((rows) => fingerprint(given.pid, rows)).catch(() => null) : await sample();
   return first !== null && await sample() === first;
 }
 
@@ -1401,7 +1697,7 @@ export async function observeClaudeDelivery(
   opts: { unknownKeepsIdle?: boolean; consoleProcesses?: typeof readWindowsConsoleProcesses } = {},
 ): Promise<ClaudeDeliveryObservation> {
   const unknown = { state: "unknown" as const, detail: "Claude runtime identity could not be established" };
-  const sample = async (): Promise<ClaudeDeliveryObservation & { fingerprint?: string }> => {
+  const sample = async (): Promise<ClaudeDeliveryObservation & { evidence?: NativeProcessEvidence }> => {
     try {
       const pid = await input.tmux.getPanePid(input.target);
       if (!pid) return unknown;
@@ -1411,19 +1707,19 @@ export async function observeClaudeDelivery(
       if (!chain) return { state: "conflict", detail: "Multiple Claude processes occupy the bound foreground" };
       const native = chain[0];
       if (native) {
-        const fingerprint = native.fingerprint;
-        const identities = chain.map((link) => claudeSessionIdentity(claudeProcessArgs(link.process)));
+        const evidence = nativeProcessEvidence(native);
+        const identities = chain.map((link) => claudeSessionIdentity(claudeProcessArgs(link.process), claudeExactArgv(link.process) !== null));
         const named = new Set(identities.filter((value): value is string => typeof value === "string"));
         if (named.size > 1) {
           // A Claude can start a fork of its own conversation, and ancestry in one foreground group doesn't show which
           // of them receives input. When only a --fork-session link names the second conversation, keep the warn-and-send
           // that held before forks were read, without verifying either.
           const unforked = new Set(identities.filter((value, index): value is string =>
-            typeof value === "string" && !rowArgv(chain[index]!.process).includes("--fork-session")));
-          if (unforked.size <= 1) return { state: "unknown", detail: "A Claude process and a fork of a conversation share the bound foreground; current conversation is unverified", fingerprint };
-          return { state: "conflict", detail: "Claude processes in the bound foreground name different conversations", fingerprint };
+            typeof value === "string" && !claudeArgvIds(claudeProcessArgs(chain[index]!.process), claudeExactArgv(chain[index]!.process) !== null)?.fork));
+          if (unforked.size <= 1) return { state: "unknown", detail: "A Claude process and a fork of a conversation share the bound foreground; current conversation is unverified", evidence };
+          return { state: "conflict", detail: "Claude processes in the bound foreground name different conversations", evidence };
         }
-        if (!input.expectedToken) return { ...unknown, fingerprint };
+        if (!input.expectedToken) return { ...unknown, evidence };
         // argv records launch identity, not the current conversation: /clear can
         // rotate the hook-persisted token without replacing this process. A sole
         // launch-token mismatch cannot distinguish that from stale resume metadata.
@@ -1435,19 +1731,19 @@ export async function observeClaudeDelivery(
         const launchedAs = (index: number) => identities[index] === input.expectedToken
           || (identities[index] === input.rotation?.token && rotationProcess(chain[index]!.process, input.rotation));
         if (named.size === 1 && !chain.some((_link, index) => launchedAs(index))) {
-          return { state: "unknown", detail: "Claude launch identity differs from the stored conversation; current conversation is unverified", fingerprint };
+          return { state: "unknown", detail: "Claude launch identity differs from the stored conversation; current conversation is unverified", evidence };
         }
         return launchedAs(0)
-          ? { state: "verified", detail: "Expected Claude conversation in the bound foreground", fingerprint }
-          : { ...unknown, fingerprint };
+          ? { state: "verified", detail: "Expected Claude conversation in the bound foreground", evidence }
+          : { ...unknown, evidence };
       }
       // Main's rule here: only a single Codex process is a conflicting runtime.
       // A Codex launcher chain in a Claude seat keeps warn-and-send (#1088 review).
       const other = nativeProcessCandidates(rows, pid, "codex").length === 1 ? selectNativeProcess(rows, pid) : null;
-      if (other) return { state: "conflict", detail: "A different native runtime occupies the bound foreground", fingerprint: other.fingerprint };
+      if (other) return { state: "conflict", detail: "A different native runtime occupies the bound foreground", evidence: nativeProcessEvidence(other) };
       const root = await observedIdleShellRoot(rows, pid, opts.consoleProcesses);
       if (root) {
-        return { state: "idle_shell", detail: "The bound foreground is an idle shell with no receiving child", fingerprint: shellFingerprint(root) };
+        return { state: "idle_shell", detail: "The bound foreground is an idle shell with no receiving child", evidence: { fingerprint: shellFingerprint(root) } };
       }
       return unknown;
     } catch { return unknown; }
@@ -1461,8 +1757,9 @@ export async function observeClaudeDelivery(
     if (first.state === "idle_shell" && second.state === "unknown") return first;
     if (second.state === "idle_shell" && first.state === "unknown") return second;
   }
-  if (first.fingerprint && second.fingerprint && first.fingerprint !== second.fingerprint) {
+  const same = first.evidence && second.evidence && mergeNativeProcessEvidence(first.evidence, second.evidence);
+  if (first.evidence && second.evidence && !same) {
     return { state: "conflict", detail: "The observed foreground process changed during delivery verification" };
   }
-  return first.state === second.state && first.fingerprint && first.fingerprint === second.fingerprint ? second : unknown;
+  return first.state === second.state && same ? second : unknown;
 }

@@ -1,7 +1,7 @@
 import type { AttentionRead, AttentionItem } from "@openrig/daemon/attention";
 import type { Action, FleetSnapshot, ViewState } from "../types.js";
 import { listItem, wrapDetailLines, type ContentLine } from "../detail.js";
-import { displayTime } from "../time.js";
+import { displayTime, timestampMs } from "../time.js";
 
 /** The bounded, confirmed-delivery or bridge-acceptance projection served by S02; no client classification. */
 export interface DeliveredHumanUpdates {
@@ -16,6 +16,11 @@ const BRIDGE_ACCEPTED_SCOPE = " · accepted by bridge";
 
 function isBridgeAcceptedUpdate(q: DeliveredHumanUpdates["items"][number]): boolean {
   return q.deliveryOutcome === "accepted" || q.deliveryReceipt.startsWith("relay-owner-notification-accepted");
+}
+
+function observedAt(item: AttentionItem): number {
+  const ms = timestampMs(item.at);
+  return Number.isFinite(ms) ? ms : -Infinity;
 }
 
 export function composeHumanUpdates(attention: AttentionRead | null, updates: DeliveredHumanUpdates | null, wanted?: string | null): AttentionRead | null {
@@ -51,7 +56,7 @@ export function composeHumanUpdates(attention: AttentionRead | null, updates: De
         files: q.evidenceRef?.startsWith("/") ? [{ label: "Update evidence", path: q.evidenceRef }] : [] };
     }
   }
-  read.items.sort((a, b) => a.kind.localeCompare(b.kind) || (a.kind === "update" ? ((b.id.startsWith("queue-update:") && b.urgency === "critical" ? 2 : b.urgency === "urgent" ? 1 : 0) - (a.id.startsWith("queue-update:") && a.urgency === "critical" ? 2 : a.urgency === "urgent" ? 1 : 0)) : 0) || (b.at ?? "").localeCompare(a.at ?? "") || a.id.localeCompare(b.id));
+  read.items.sort((a, b) => a.kind.localeCompare(b.kind) || (a.kind === "update" ? ((b.id.startsWith("queue-update:") && b.urgency === "critical" ? 2 : b.urgency === "urgent" ? 1 : 0) - (a.id.startsWith("queue-update:") && a.urgency === "critical" ? 2 : a.urgency === "urgent" ? 1 : 0)) : 0) || observedAt(b) - observedAt(a) || a.id.localeCompare(b.id));
   if (wanted?.startsWith("human-update:") && read.detail?.item.id !== wanted) {
     read.detail = null;
     read.detailError = "Selected delivered update is unavailable or outside the retained window. Return to Feed and refresh.";
@@ -99,7 +104,7 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
           lines.push(listItem(`Send the recorded answers back to ${d.item.asker ?? "the asker"} and close this request`, { type: "act", act: "answer", qitemId, verb, actorSession }));
         } else {
           for (const q of open)
-            for (const o of q.options) lines.push(listItem(`Answer "${q.question}": ${o.label}${o.recommended ? " (recommended)" : ""}`,
+            for (const o of q.options) lines.push(listItem(`Answer "${q.question}"${q.irreversible ? " (can't be undone)" : ""}: ${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`,
               { type: "act", act: "answer", qitemId, verb, actorSession, questionId: q.id, optionId: o.id }));
         }
         if (verb !== "resolve" && (verb === "approve" || open.length)) {
@@ -207,7 +212,8 @@ function questionLines(item: AttentionItem): string[] {
     const answer = answerOf(item, q.id);
     const state = answer == null ? "unanswered" : typeof answer === "string"
       ? `answered: ${q.options.find(o => o.id === answer)?.label ?? answer}` : `answered in their words: ${answer.text}`;
-    return [`${n + 1}. ${q.question} (${state})`, `   Options: ${q.options.map(o => o.recommended ? `${o.label} (recommended)` : o.label).join(" · ")}`];
+    return [`${n + 1}. ${q.question}${q.irreversible ? " (can't be undone)" : ""} (${state})`,
+      `   Options: ${q.options.map(o => `${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`).join(" · ")}`];
   })];
 }
 

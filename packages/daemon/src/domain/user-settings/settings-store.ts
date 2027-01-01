@@ -18,17 +18,17 @@
 import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, realpathSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import * as os from "node:os";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "../../queue-wait-settings.js";
 import { isIP } from "node:net";
+import { getOpenRigHome, userHome } from "../../openrig-compat.js";
 
 const DEFAULT_CONFIG_PATH = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "config.json",
 );
 
 const DEFAULT_WORKSPACE_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "workspace",
 );
 
@@ -36,18 +36,18 @@ const DEFAULT_WORKSPACE_ROOT = path.join(
 // altitude is the TOP of this root: <root>/<CHAIN>.md, then
 // <root>/rigs/<rig>/<CHAIN>.md, then <root>/rigs/<rig>/seats/<seat>/<CHAIN>.md.
 const DEFAULT_TOPOLOGY_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "topology",
 );
 
 // OPR.0.5.9.5 Wave B — canonical addressable context library.
 const DEFAULT_CONTEXT_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "context",
 );
 
 const DEFAULT_SKILLS_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "skills",
 );
 
@@ -61,7 +61,7 @@ const DEFAULT_SKILLS_ROOT = path.join(
  *  fallback and must emit the named advisory when a read resolves here. */
 export function resolveLegacyTopologyRigsRoot(): string {
   const sharedDocsRoot = process.env["OPENRIG_SHARED_DOCS_ROOT"]?.trim()
-    || path.join(os.homedir(), ".openrig", "shared-docs");
+    || path.join(userHome(), ".openrig", "shared-docs");
   return path.join(sharedDocsRoot, "rigs");
 }
 
@@ -125,12 +125,20 @@ export const SETTINGS_VALID_KEYS = [
   "skills.root",
   // OPR.0.7.0.13 (router): the person's recorded yes to OpenRig's one-line seat-skills bootstrap in AGENTS.md / CLAUDE.md.
   "skills.router_line.enabled",
+  // openrig-core skills this machine leaves out of its vendored plugin copy (plugin-vendor-service.ts).
+  "skills.core_leave_out",
   "onboarding.default_pack.enabled",
   "launch.non_interruptive",
   "launch.codex_login_shell",
+  // #3245: off for a Claude login whose managed settings set disableSideloadFlags. A Claude seat then starts without
+  // CLAUDE_CODE_PLUGIN_DIRS, which that setting refuses; read at each launch. Twin of the CLI key.
+  "launch.claude_sideload",
   "health.context_pressure.warning_percent",
   "health.context_pressure.critical_percent",
   "files.allowlist",
+  // The local Studio Files service's unix socket: the allowlisted roots it serves are saved and versioned through it
+  // (routes/files.ts). Read once at daemon start; empty (the default) leaves every root Core's own. Lockstep with the CLI twin.
+  "files.studio_socket",
   "progress.scan_roots",
   "ui.preview.refresh_interval_seconds",
   "ui.preview.max_pins",
@@ -138,6 +146,12 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
+  // The managed Studio's environment file: a door (a server hooks module) in front of it and the settings that go with it
+  // (studio-environment.ts), read and checked at every Studio start; one that fails a check keeps Studio off with the reason.
+  // Default unset: the local owner's Studio.
+  "studio.environment_file",
   // TUI topology: whether a remote rig's seats may be read through this daemon (off by default).
   "ui.topology_remote_seats",
   // OPR.0.4.0.1 — global cap on simultaneously-live terminals (default 2).
@@ -171,9 +185,15 @@ export const SETTINGS_VALID_KEYS = [
   // Codex runtime. When false, operator is managing Codex config
   // independently — daemon does NOT mutate.
   "runtime.codex.hooks_enabled",
+  // Opt-in pre-review window for a Codex seat's PermissionRequest hook.
+  // 0/unset (default) = off, byte-identical to the pre-feature path. A
+  // whole number of seconds, clamped to 0..120; the permission-answer
+  // hook clamps again defensively since this value is also readable as
+  // a seat env var outside the store's own validation.
+  "runtime.codex.prereview_window_seconds",
   "runtime.readiness_timeout_seconds",
   // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10:
-  // 8 keys (lockstep with cli/src/config-store.ts VALID_KEYS).
+  // 9 keys (lockstep with cli/src/config-store.ts VALID_KEYS).
   // Opt-in default-off; daemon ContextMonitor reads `enabled` +
   // `threshold_percent` to decide when to send pre-compact prep +
   // /compact. The daemon wraps `pre_compact_instruction` with usage
@@ -189,6 +209,9 @@ export const SETTINGS_VALID_KEYS = [
   "policies.claude_compaction.message_inline",
   "policies.claude_compaction.message_file_path",
   "policies.claude_compaction.post_restore_audit_instruction",
+  // #4839: opt-in (0 = off), minutes a new automatic preparation may wait while a person or the operator agent is
+  // writing to the seat, counted from when it first became due.
+  "policies.claude_compaction.live_conversation_max_delay_minutes",
   "policies.idle_gate_qitem.scan_interval_seconds",
   "policies.idle_gate_qitem.active_wake_interval_seconds",
   // B6 founder ruling — idle-gate auto-registration is NOT default-on. "off"
@@ -202,6 +225,7 @@ export const SETTINGS_VALID_KEYS = [
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
   "policies.seat_scale.max_reaps_per_24h",
+  "policies.seat_scale.on_demand_quiet_seconds",
   "policies.seat_scale.protected_rigs",
   "policies.seat_scale.opt_in_rigs",
   "snapshots.periodic.enabled",
@@ -218,6 +242,8 @@ export const SETTINGS_VALID_KEYS = [
   "terminal.history_limit",
   "terminal.fixed_geometry",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the CLI key (#5642).
+  "terminal.macos_app",
   // Slice 15 (OPR.0.7.0.15) — compact command-output defaults; CLI-read, twin of the CLI key.
   "output.compact",
   "output.whoami_peers",
@@ -254,6 +280,7 @@ export const SETTINGS_VALID_KEYS = [
   // flip is read at the next daily maintenance tick — never retroactive to an
   // in-flight sweep.
   "retention.enabled",
+  "retention.recaps_keep",
   "retention.transitions_days",
   "retention.watchdog_days",
   "retention.usage_samples_days",
@@ -263,12 +290,17 @@ export const SETTINGS_VALID_KEYS = [
   // only its id (queue-erasure). 0 (default) keeps them.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent (queue-retention scrubAgedSendLogText); who, to whom,
+  // when and the outcome stay. 90 by default; 0 keeps the text. Nothing goes in the first 14 days after it arrives.
+  "retention.send_log_text_days",
   // Where queue erasure appends each erased id and action (JSON lines), for replaying after a restore; empty keeps none.
   "retention.erasure_ledger",
   "retention.watchdog_keep_per_job",
   // Slice 22 outcome 9 — stream retention: unreferenced items older than N days or beyond the newest N.
   "retention.stream_days",
   "retention.stream_max_items",
+  // #4903: exec run events, removed this many days after the run's outcome; 0 keeps them.
+  "retention.exec_run_events_days",
   "stream.intake",
   "retention.batch_size",
   // S04 (OPR.0.5.5.4) — pickup-receipt stall threshold; net-new key, OPENRIG_* only,
@@ -323,17 +355,22 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "specs.builtins_visible": { primary: "OPENRIG_SPECS_BUILTINS_VISIBLE" },
   "skills.root": { primary: "OPENRIG_SKILLS_ROOT" },
   "skills.router_line.enabled": { primary: "OPENRIG_SKILLS_ROUTER_LINE_ENABLED" },
+  "skills.core_leave_out": { primary: "OPENRIG_SKILLS_CORE_LEAVE_OUT" },
   "onboarding.default_pack.enabled": { primary: "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED" },
   "launch.non_interruptive": { primary: "OPENRIG_LAUNCH_NON_INTERRUPTIVE" },
   "launch.codex_login_shell": { primary: "OPENRIG_LAUNCH_CODEX_LOGIN_SHELL" },
+  "launch.claude_sideload": { primary: "OPENRIG_LAUNCH_CLAUDE_SIDELOAD" },
   "health.context_pressure.warning_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_WARNING_PERCENT" },
   "health.context_pressure.critical_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_CRITICAL_PERCENT" },
   "files.allowlist": { primary: "OPENRIG_FILES_ALLOWLIST" },
+  "files.studio_socket": { primary: "OPENRIG_FILES_STUDIO_SOCKET" },
   "progress.scan_roots": { primary: "OPENRIG_PROGRESS_SCAN_ROOTS" },
   "ui.preview.refresh_interval_seconds": { primary: "OPENRIG_UI_PREVIEW_REFRESH_INTERVAL_SECONDS" },
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
+  "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
@@ -355,6 +392,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   // OPENRIG_X primary only per the post-rename 5-key boundary doctrine
   // (no RIGGED_X legacy on net-new keys).
   "runtime.codex.hooks_enabled": { primary: "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED" },
+  "runtime.codex.prereview_window_seconds": { primary: "OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS" },
   "runtime.readiness_timeout_seconds": { primary: "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS" },
   // Slice 27 — Claude auto-compaction policy. Net-new keys; OPENRIG_X
   // primary only.
@@ -366,6 +404,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.claude_compaction.message_inline": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE" },
   "policies.claude_compaction.message_file_path": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH" },
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
@@ -374,6 +413,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
   "policies.seat_scale.max_reaps_per_24h": { primary: "OPENRIG_POLICIES_SEAT_SCALE_MAX_REAPS_PER_24H" },
+  "policies.seat_scale.on_demand_quiet_seconds": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ON_DEMAND_QUIET_SECONDS" },
   "policies.seat_scale.protected_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_PROTECTED_RIGS" },
   "policies.seat_scale.opt_in_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OPT_IN_RIGS" },
   "snapshots.periodic.enabled": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_ENABLED" },
@@ -385,6 +425,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -406,16 +447,19 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "acp.to": { primary: "OPENRIG_ACP_TO" },
   // OPR.0.4.6.FS-1 W2 — retention knobs; net-new keys, OPENRIG_* primary only.
   "retention.enabled": { primary: "OPENRIG_RETENTION_ENABLED" },
+  "retention.recaps_keep": { primary: "OPENRIG_RETENTION_RECAPS_KEEP" },
   "retention.transitions_days": { primary: "OPENRIG_RETENTION_TRANSITIONS_DAYS" },
   "retention.watchdog_days": { primary: "OPENRIG_RETENTION_WATCHDOG_DAYS" },
   "retention.usage_samples_days": { primary: "OPENRIG_RETENTION_USAGE_SAMPLES_DAYS" },
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "retention.watchdog_keep_per_job": { primary: "OPENRIG_RETENTION_WATCHDOG_KEEP_PER_JOB" },
   "retention.stream_days": { primary: "OPENRIG_RETENTION_STREAM_DAYS" },
   "retention.stream_max_items": { primary: "OPENRIG_RETENTION_STREAM_MAX_ITEMS" },
+  "retention.exec_run_events_days": { primary: "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
   // S04 — net-new key; OPENRIG_* primary only.
@@ -457,17 +501,22 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "specs.builtins_visible": ["specs", "builtinsVisible"],
   "skills.root": ["skills", "root"],
   "skills.router_line.enabled": ["skills", "routerLine", "enabled"],
+  "skills.core_leave_out": ["skills", "coreLeaveOut"],
   "onboarding.default_pack.enabled": ["onboarding", "defaultPack", "enabled"],
   "launch.non_interruptive": ["launch", "nonInterruptive"],
   "launch.codex_login_shell": ["launch", "codexLoginShell"],
+  "launch.claude_sideload": ["launch", "claudeSideload"],
   "health.context_pressure.warning_percent": ["health", "contextPressure", "warningPercent"],
   "health.context_pressure.critical_percent": ["health", "contextPressure", "criticalPercent"],
   "files.allowlist": ["files", "allowlist"],
+  "files.studio_socket": ["files", "studioSocket"],
   "progress.scan_roots": ["progress", "scanRoots"],
   "ui.preview.refresh_interval_seconds": ["ui", "preview", "refreshIntervalSeconds"],
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
+  "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
@@ -485,6 +534,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "feed.subscriptions.progress": ["feed", "subscriptions", "progress"],
   "feed.subscriptions.audit_log": ["feed", "subscriptions", "auditLog"],
   "runtime.codex.hooks_enabled": ["runtime", "codex", "hooksEnabled"],
+  "runtime.codex.prereview_window_seconds": ["runtime", "codex", "prereviewWindowSeconds"],
   "runtime.readiness_timeout_seconds": ["runtime", "readinessTimeoutSeconds"],
   "policies.claude_compaction.preparation_root": ["policies", "claudeCompaction", "preparationRoot"],
   "policies.claude_compaction.enabled": ["policies", "claudeCompaction", "enabled"],
@@ -494,6 +544,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.claude_compaction.message_inline": ["policies", "claudeCompaction", "messageInline"],
   "policies.claude_compaction.message_file_path": ["policies", "claudeCompaction", "messageFilePath"],
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
+  "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
@@ -502,6 +553,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
   "policies.seat_scale.max_reaps_per_24h": ["policies", "seatScale", "maxReapsPer24h"],
+  "policies.seat_scale.on_demand_quiet_seconds": ["policies", "seatScale", "onDemandQuietSeconds"],
   "policies.seat_scale.protected_rigs": ["policies", "seatScale", "protectedRigs"],
   "policies.seat_scale.opt_in_rigs": ["policies", "seatScale", "optInRigs"],
   "snapshots.periodic.enabled": ["snapshots", "periodic", "enabled"],
@@ -512,6 +564,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -532,16 +585,19 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "decisions.template_dir": ["decisions", "templateDir"],
   "acp.to": ["acp", "to"],
   "retention.enabled": ["retention", "enabled"],
+  "retention.recaps_keep": ["retention", "recapsKeep"],
   "retention.transitions_days": ["retention", "transitionsDays"],
   "retention.watchdog_days": ["retention", "watchdogDays"],
   "retention.usage_samples_days": ["retention", "usageSamplesDays"],
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "retention.watchdog_keep_per_job": ["retention", "watchdogKeepPerJob"],
   "retention.stream_days": ["retention", "streamDays"],
   "retention.stream_max_items": ["retention", "streamMaxItems"],
+  "retention.exec_run_events_days": ["retention", "execRunEventsDays"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
   "queue.pickup_stall_threshold_minutes": ["queue", "pickupStallThresholdMinutes"],
@@ -680,7 +736,8 @@ export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed
 /**
  * What a saved daemon.allowed_origins value holds that the browser boundary will ignore (twin of the CLI store's). The boundary
  * reads an http(s) entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it, so an entry
- * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten (decision-20261208-0053).
+ * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten: it's a likely typo, not a
+ * reason to stop the save, since the list's other entries still apply and OPENRIG_ALLOWED_ORIGINS can replace the setting.
  */
 export function ignoredOriginEntries(raw: string): string[] {
   return raw.split(",").map((item) => item.trim())
@@ -848,17 +905,22 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "specs.builtins_visible": return true;
     case "skills.root": return DEFAULT_SKILLS_ROOT;
     case "skills.router_line.enabled": return false;
+    case "skills.core_leave_out": return "";
     case "onboarding.default_pack.enabled": return true;
     case "launch.non_interruptive": return false;
     case "launch.codex_login_shell": return false;
+    case "launch.claude_sideload": return true;
     case "health.context_pressure.warning_percent": return 95;
     case "health.context_pressure.critical_percent": return 99;
+    case "files.studio_socket": return ""; // unset: no Studio Files service; every root is Core's own
     // Preview Terminal v0 (PL-018) defaults — match cli/src/config-store.ts.
     case "ui.preview.refresh_interval_seconds": return 3;
     case "ui.preview.max_pins": return 4;
     case "ui.preview.default_lines": return 50;
     case "ui.timezone": return "America/Los_Angeles";
-    case "ui.enabled": return false;
+    case "ui.enabled": return true;
+    case "press.enabled": return true;
+    case "studio.environment_file": return "";
     case "ui.topology_remote_seats": return false;
     case "recovery.auto_drive_provider_prompts": return false;
     case "recovery.provider_auth_env_allowlist": return "";
@@ -880,6 +942,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     // Daemon ensures `codex_hooks = true` in ~/.codex/config.toml on
     // launch unless operator explicitly sets to false.
     case "runtime.codex.hooks_enabled": return true;
+    case "runtime.codex.prereview_window_seconds": return 0;
     case "runtime.readiness_timeout_seconds": return 30;
     // Slice 27 — Claude auto-compaction policy defaults. Opt-in
     // default-off; threshold 80% per spec. Pre/post defaults point at
@@ -894,6 +957,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.claude_compaction.message_inline": return DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION;
     case "policies.claude_compaction.message_file_path": return defaultClaudeCompactionExtraInstructionFilePath();
     case "policies.claude_compaction.post_restore_audit_instruction": return DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION;
+    case "policies.claude_compaction.live_conversation_max_delay_minutes": return 0;
     case "policies.idle_gate_qitem.scan_interval_seconds": return 60;
     case "policies.idle_gate_qitem.active_wake_interval_seconds": return 900;
     // B6 — NOT default-on by founder ruling; "all" is the explicit fleet opt-in.
@@ -903,6 +967,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.seat_scale.observe": return true;
     case "policies.seat_scale.idle_threshold_minutes": return 240;
     case "policies.seat_scale.max_reaps_per_24h": return 12;
+    case "policies.seat_scale.on_demand_quiet_seconds": return 120;
     case "policies.seat_scale.protected_rigs": return '["coordination"]';
     case "policies.seat_scale.opt_in_rigs": return "[]";
     case "snapshots.periodic.enabled": return true;
@@ -916,6 +981,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "terminal.history_limit": return 10000;
     case "terminal.fixed_geometry": return false;
     case "terminal.inherit_tmux_environment": return false;
+    case "terminal.macos_app": return "";
     case "output.compact": return false;
     case "output.whoami_peers": return 8;
     case "output.rebuild_recaps": return 3;
@@ -943,16 +1009,19 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     // terminal+aged transitions >30d; prune watchdog_history >14d keep-50/job;
     // 500 rows/qitems per bounded batch; enabled by default).
     case "retention.enabled": return true;
+    case "retention.recaps_keep": return 0;
     case "retention.transitions_days": return 30;
     case "retention.watchdog_days": return 14;
     case "retention.usage_samples_days": return 14;
     case "retention.events_days": return 0; // 0 = keep; pruning is opt-in
     case "retention.closed_content_days": return 0; // 0 = keep; closed-work erasure is opt-in
     case "retention.closed_metadata_days": return 0;
+    case "retention.send_log_text_days": return 90; // 0 = keep the text
     case "retention.erasure_ledger": return ""; // empty = keep no ledger
     case "retention.watchdog_keep_per_job": return 50;
     case "retention.stream_days": return 30;
     case "retention.stream_max_items": return 20000;
+    case "retention.exec_run_events_days": return 30; // 0 = keep
     case "stream.intake": return "queue.worker";
     case "retention.batch_size": return 500;
     case "queue.pickup_stall_threshold_minutes": return 3;
@@ -971,6 +1040,15 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
 function coerceValue(key: SettingsValidKey, raw: string, workspaceRoot: string): string | number | boolean {
   const def = getDefaultValue(key, workspaceRoot);
   if (typeof def === "number") {
+    // This key caps rather than rejects an out-of-range whole number, so a person (or a seat
+    // launched with a hand-set env var) who overshoots the window gets the longest/shortest
+    // window instead of a failed write.
+    if (key === "runtime.codex.prereview_window_seconds") {
+      if (!/^-?\d+$/.test((raw ?? "").trim())) {
+        throw new Error(`Invalid value for ${key}: must be a whole number of seconds, got "${raw}"`);
+      }
+      return Math.min(120, Math.max(0, parseInt(raw, 10)));
+    }
     const n = parseInt(raw, 10);
     if (isNaN(n)) throw new Error(`Invalid value for ${key}: expected a number, got "${raw}"`);
     return n;
@@ -1000,6 +1078,7 @@ function choiceConstraint(choices: readonly string[], message: (raw: string) => 
   });
 }
 const PROVIDER_SELECTED_CHOICES: readonly string[] = ["", "claude", "codex", "claude,codex", "codex,claude"];
+const MACOS_APP_CHOICES: readonly string[] = ["", "ghostty", "terminal", "iterm2"];
 
 function positiveIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
@@ -1037,6 +1116,20 @@ function seatScaleRigListConstraint(raw: string): void {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
+  "studio.environment_file": (raw) => {
+    // The managed Studio's environment file: an absolute path, or "" for none (the ordinary local Studio).
+    if (raw.trim() && !path.isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
+  },
+  "skills.core_leave_out": (raw) => {
+    // Skill folder names, because the daemon moves those folders out of its vendored openrig-core copy.
+    const bad = raw.split(",").map((id) => id.trim()).filter((id) => id && !/^[a-z0-9][a-z0-9-]*$/.test(id));
+    if (bad.length) throw new Error(`Invalid value for skills.core_leave_out: comma-separated openrig-core skill names (e.g. digests), or "" for none; not a skill name: ${bad.join(", ")}`);
+  },
+  "retention.recaps_keep": (raw, value) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
+    }
+  },
   "policies.seat_scale.idle_threshold_minutes": (raw, value) => {
     positiveIntegerConstraint("policies.seat_scale.idle_threshold_minutes")(raw, value);
     if (typeof value !== "number" || value < 60 || value > 525600) throw new RangeError("Seat idle threshold must be 60..525600 whole minutes");
@@ -1047,10 +1140,28 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
     if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
   },
+  "policies.seat_scale.on_demand_quiet_seconds": (raw, value) => {
+    // An on-demand seat sleeps this long after its work is done: at least 30 seconds, at most a day.
+    positiveIntegerConstraint("policies.seat_scale.on_demand_quiet_seconds")(raw, value);
+    if (typeof value !== "number" || value < 30 || value > 86400) throw new RangeError("On-demand quiet window must be 30..86400 whole seconds");
+  },
+  // Range is clamped in coerceValue, not rejected here - this only guards the file-read path
+  // (a hand-edited config.json) against a value of the wrong shape entirely.
+  "runtime.codex.prereview_window_seconds": (_raw, value) => {
+    if (typeof value !== "number" || !Number.isInteger(value)) {
+      throw new Error("Codex pre-review window must be a whole number of seconds");
+    }
+  },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
+  // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+  "terminal.macos_app": described({ choices: MACOS_APP_CHOICES }, (raw, value) => {
+    if (typeof value !== "string" || !MACOS_APP_CHOICES.includes(value)) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
+    }
+  }),
   // #4166 review: the daemon must reject what the CLI's retryInteger rejects, so both
   // writers stay in lockstep (same bounds, same style as the seat_scale entries above).
   "transport.retry_enabled": (_raw, value) => {
@@ -1188,6 +1299,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       );
     }
   },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": (raw, coerced) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0 || coerced > 60) {
+      throw new Error(`Invalid value for policies.claude_compaction.live_conversation_max_delay_minutes: must be an integer in [0, 60] (0 is off), got "${raw}"`);
+    }
+  },
   "snapshots.periodic.interval_seconds": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim())) {
       throw new Error(
@@ -1254,9 +1370,24 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       throw new Error(`Invalid value for retention.closed_content_days: must be an integer >= 0 (0 keeps the content), got "${raw}"`);
     }
   },
+  "retention.exec_run_events_days": (raw, coerced) => {
+    // As retention.send_log_text_days below: a saved 1e21 reads back as the same whole number, never as the 30-day default.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.exec_run_events_days: must be an integer >= 0 (0 keeps them), got "${raw}"`);
+    }
+  },
   "retention.closed_metadata_days": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
+    }
+  },
+  "retention.send_log_text_days": (raw, coerced) => {
+    // A saved 1000000000000000000000 reads back from the file as the number 1e21, written "1e+21": the same whole number,
+    // so it's kept, never swapped for the 90-day default that would remove text this setting keeps.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
     }
   },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
@@ -1308,6 +1439,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       throw new Error("Invalid decisions.template_dir: use an absolute path, or an empty string for the shipped templates only");
     }
   }),
+  "files.studio_socket": described({ format: "absolute-path-or-empty" }, (_raw, value) => {
+    if (typeof value !== "string" || (value !== "" && (!path.isAbsolute(value) || value.includes("\0")))) {
+      throw new Error("Invalid files.studio_socket: use the absolute path of the Studio Files service's socket, or an empty string for none");
+    }
+  }),
   // rig acp serve's receiver when --to isn't given: a team seat, member@rig, or empty for none.
   "acp.to": described({ format: "member@rig-or-empty" }, (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && !/^[^@\s]+@[^@\s]+$/.test(value))) {
@@ -1330,6 +1466,33 @@ function coerceAndValidate(key: SettingsValidKey, raw: string, workspaceRoot: st
   const coerced = coerceValue(key, raw, workspaceRoot);
   validateKeyConstraints(key, raw, coerced);
   return coerced;
+}
+
+
+/** policies.claude_compaction.enabled as read from config.json (#4364): the exact spellings true, "true", 1 and "1" are on, and
+ *  false, "false", 0 and "0" are off. Any other value keeps its effect from before this rule, on (a JavaScript truthy
+ *  value), with a warning that the setting should be a JSON boolean. Missing, null and "" never reach here (they fall back
+ *  to off). Lockstep with the other reader. */
+export function claudeCompactionEnabledFromFile(value: unknown): { value: unknown; warning?: string } {
+  if (value === true || value === "true" || value === 1 || value === "1") return { value: true };
+  if (value === false || value === "false" || value === 0 || value === "0") return { value: false };
+  // Any other value keeps exactly the effect it had: the value itself, which OpenRig's own check reads by truthiness and the
+  // launcher's strict check (=== true) doesn't read as an opt-in, so Claude's own idle compaction stays. Its description
+  // never throws (a value too deep to serialize is named by its type).
+  let shown: string;
+  try { shown = JSON.stringify(value) ?? String(value); } catch { shown = Array.isArray(value) ? "an array" : `a ${typeof value}`; }
+  if (shown.length > 80) shown = Array.isArray(value) ? "an array" : `a ${typeof value}`;
+  return { value, warning: `file value for policies.claude_compaction.enabled is ${shown}, not a JSON boolean; `
+    + `it keeps its effect from before (OpenRig's own compaction reads it as ${value ? "on" : "off"}; Claude's own idle compaction stays). `
+    + "Write true or false (rig config set policies.claude_compaction.enabled true|false)" };
+}
+
+/** The warning above, printed once per distinct text in this process, not on every policy read. */
+const warnedCompactionValues = new Set<string>();
+function warnCompactionValueOnce(prefix: string, warning: string): void {
+  if (warnedCompactionValues.has(warning)) return;
+  warnedCompactionValues.add(warning);
+  process.stderr.write(`${prefix} ${warning}\n`);
 }
 
 function validateTypedFileValue(key: SettingsValidKey, value: string | number | boolean): void {
@@ -1406,6 +1569,8 @@ export interface ClaudeCompactionPolicy {
   messageInline: string;
   messageFilePath: string;
   postRestoreAuditInstruction: string;
+  /** #4839: 0 (the default) is off. Optional so a policy built before the key reads as off. */
+  liveConversationMaxDelayMinutes?: number;
 }
 
 export interface ContextPressurePolicy {
@@ -1441,6 +1606,17 @@ export class SettingsStore {
 
   constructor(configPath?: string) {
     this.configPath = configPath ?? DEFAULT_CONFIG_PATH;
+  }
+
+  /** Read-only references for rename preflight, including a saved value hidden by an environment override. */
+  explicitValues(key: SettingsValidKey): Array<{ source: "env" | "file"; value: unknown; location: string }> {
+    const values: Array<{ source: "env" | "file"; value: unknown; location: string }> = [];
+    const env = readEnv(ENV_MAP[key].primary, ENV_MAP[key].legacy);
+    if (env !== undefined && env !== "") values.push({ source: "env", value: env, location: ENV_MAP[key].primary });
+    const file = getNestedValue(this.readConfigFile(), KEY_TO_PATH[key]);
+    if (file !== undefined && file !== null && file !== "") values.push({ source: "file", value: file,
+      location: `${this.configPath}: ${KEY_TO_PATH[key].join(".")}` });
+    return values;
   }
 
   resolveOne(key: SettingsValidKey, fileConfig?: Record<string, unknown>, workspaceRoot?: string): ResolvedSetting {
@@ -1499,6 +1675,11 @@ export class SettingsStore {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, wr);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return { value: defaultValue, source: "default", defaultValue };
+      }
+      if (key === "policies.claude_compaction.enabled") {
+        const read = claudeCompactionEnabledFromFile(fileVal);
+        if (read.warning) warnCompactionValueOnce("[openrig-settings]", read.warning);
+        return { value: read.value as string | number | boolean, source: "file", defaultValue };
       }
       // Validate the file-source value too. Hand-edited config.json
       // with a bad threshold (0, "80abc", 80.5, etc.) falls back to
@@ -1569,6 +1750,7 @@ export class SettingsStore {
       messageInline: this.resolveOne("policies.claude_compaction.message_inline", fc, wr).value as string,
       messageFilePath: this.resolveOne("policies.claude_compaction.message_file_path", fc, wr).value as string,
       postRestoreAuditInstruction: this.resolveOne("policies.claude_compaction.post_restore_audit_instruction", fc, wr).value as string,
+      liveConversationMaxDelayMinutes: this.resolveOne("policies.claude_compaction.live_conversation_max_delay_minutes", fc, wr).value as number,
     };
   }
 
@@ -1680,7 +1862,13 @@ export class SettingsStore {
     }
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
-    const coerced = coerceAndValidate(key, value, wr);
+    let coerced = coerceAndValidate(key, value, wr);
+    // The empty default leaves this key as text. Save valid limits as numbers
+    // for the CLI while preserving the API's handling of other inputs.
+    if (key === "ui.terminal.max_live_terminals" && /^\d+$/.test(value.trim())) {
+      const limit = Number(value);
+      if (Number.isSafeInteger(limit) && limit > 0) coerced = limit;
+    }
     setNestedValue(fc, KEY_TO_PATH[key], coerced);
     if (key === "health.context_pressure.warning_percent" || key === "health.context_pressure.critical_percent") {
       const warning = getNestedValue(fc, KEY_TO_PATH["health.context_pressure.warning_percent"])

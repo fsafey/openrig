@@ -174,7 +174,7 @@ describe.skipIf(process.platform === "win32")("Claude managed bootstrap selects 
   });
   it.each(["relative", "unset"] as const)("startup with missing binding cwd bootstraps the stored node's %s selection", async selection => {
     const f = fixture(selection, true, true);
-    f.db.exec(`CREATE TABLE node_permission_selections(node_id TEXT, runtime TEXT, mode TEXT);
+    f.db.exec(`CREATE TABLE node_permission_selections(node_id TEXT, runtime TEXT, mode TEXT, actor TEXT, reason TEXT);
       CREATE TABLE node_startup_context(node_id TEXT PRIMARY KEY, projection_entries_json TEXT, resolved_files_json TEXT, startup_actions_json TEXT, runtime TEXT);
       CREATE TABLE sessions(id TEXT, node_id TEXT, session_name TEXT);
       CREATE TABLE bootstrap_runs(rig_id TEXT, source_kind TEXT, source_ref TEXT, created_at TEXT);
@@ -199,7 +199,7 @@ describe.skipIf(process.platform === "win32")("Claude managed bootstrap selects 
       binding, adapter: f.adapter,
       plan: { runtime: "claude-code", cwd: f.cwd, entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] },
       resolvedStartupFiles: [], startupActions: [], isRestore: false });
-    expect(result).toMatchObject({ ok: true });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
     expect(statuses).toEqual(["pending", "ready"]);
     expect(f.launches[0].statePath).toBe(f.statePath);
     expect(f.launches[0].state).toMatchObject({ ...sentinel, hasCompletedOnboarding: true,
@@ -308,7 +308,7 @@ function classicLaunch(f: ReturnType<typeof fixture>, childEnv: Record<string, s
 }
 
 describe.skipIf(process.platform === "win32")("classic bootstrap when the daemon selects CLAUDE_CONFIG_DIR", () => {
-  it("child inheriting the daemon's default-looking selection gets onboarding and trust (the mvs-dev-01 shape)", async () => {
+  it("child inheriting the daemon's default-looking selection gets onboarding and trust (a reported shape)", async () => {
     const f = fixture("default-looking", false, false);
     const binding = classicLaunch(f, { HOME: f.env.HOME, CLAUDE_CONFIG_DIR: f.env.CLAUDE_CONFIG_DIR });
     await f.adapter.deliverStartup([], binding);

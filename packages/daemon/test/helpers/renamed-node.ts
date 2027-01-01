@@ -11,7 +11,8 @@ export function renamedNode(home: string, name: string): string {
   if (process.platform === "darwin") {
     const library = `libnode.${process.versions.modules}.dylib`;
     const installed = path.resolve(path.dirname(source), "../lib", library);
-    if (fs.existsSync(installed)) fs.symlinkSync(installed, path.join(home, library));
+    const local = path.join(home, library);
+    if (fs.existsSync(installed) && !fs.existsSync(local)) fs.symlinkSync(installed, local);
   }
   return target;
 }

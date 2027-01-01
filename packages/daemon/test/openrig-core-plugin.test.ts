@@ -38,10 +38,16 @@ const EXPECTED_SKILLS = [
   "applying-a-permission-policy",
   "claude-compaction-restore",
   "delegating-work",
+  // The person's decisions for a seat's work, read before acting or asking, and cited when used.
+  "decisions",
+  // The Press writer: one copy, the one Studio's host registers duties with.
+  "digests",
   "forming-an-openrig-mental-model",
   "loading-addressable-markdown",
   "messaging-the-human",
   "mission-slice-sop",
+  // A person's Needs you notes, distilled from what they did with their cards (the Operator's daily reminder).
+  "needs-notes",
   "openrig-operating-model",
   "openrig-skills",
   "openrig-user",
@@ -49,9 +55,10 @@ const EXPECTED_SKILLS = [
   "queue-handoff",
   "refocusing",
   "retiring-and-inheriting-a-seat",
+  "running-a-service",
   "seat-continuity-and-handover",
   "session-compaction-and-restore",
-  // One-release compatibility redirect. The editable doctrine lives only in
+  // A compatibility redirect for the former name. The editable doctrine lives only in
   // agent-operated-software.
   "software-for-agents",
 ];
@@ -190,8 +197,11 @@ describe("openrig-core plugin — skills (HG-2.1 skill content per agentskills.i
     }
 
     expect(legacy).toContain("agent-operated-software");
-    expect(legacy).toMatch(/retire|remove/i);
-    expect(legacy).toContain("0.6.0");
+    // A kept compatibility alias for the former name, with no removal version it has already outlived.
+    expect(legacy).toMatch(/stage: deprecated/);
+    expect(legacy).toMatch(/successor: agent-operated-software/);
+    expect(legacy).not.toMatch(/remove_in|remove (?:this redirect )?in \d|one-release/i);
+    expect(legacy).not.toContain("0.6.0");
     expect(Buffer.byteLength(legacy, "utf8")).toBeLessThan(1_200);
     expect(legacy).not.toContain("# Software for agents — the markdown control plane");
   });
@@ -245,6 +255,57 @@ describe("openrig-core plugin — skills (HG-2.1 skill content per agentskills.i
       const next = spawnSync(process.execPath, [script, "--root", root, "guide.md#next"], { encoding: "utf8" });
       expect(next.status, next.stderr).toBe(0);
       expect(next.stdout).toBe(resolveAddress(text, ["next"]).text);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ends a shipped Markdown address at a heading indented up to three spaces, like the core reader", () => {
+    const root = fs.mkdtempSync(nodePath.join(fs.realpathSync("/tmp"), "openrig-loader-indent-"));
+    const script = nodePath.join(PLUGIN_ROOT, "skills", "loading-addressable-markdown", "scripts", "resolve-markdown.mjs");
+    const text = "## Ship\nKeep.\n  ## Archive\nOld.\n    ## Code\nStill archive.\n";
+    try {
+      fs.writeFileSync(nodePath.join(root, "guide.md"), text);
+      for (const slug of ["ship", "archive"]) {
+        const result = spawnSync(process.execPath, [script, "--root", root, `guide.md#${slug}`], { encoding: "utf8" });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toBe(resolveAddress(text, [slug]).text);
+      }
+      const code = spawnSync(process.execPath, [script, "--root", root, "guide.md#code"], { encoding: "utf8" });
+      expect(code.status).toBe(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an indented heading inside an HTML comment out of a shipped Markdown address, like the core reader", () => {
+    const root = fs.mkdtempSync(nodePath.join(fs.realpathSync("/tmp"), "openrig-loader-comment-"));
+    const script = nodePath.join(PLUGIN_ROOT, "skills", "loading-addressable-markdown", "scripts", "resolve-markdown.mjs");
+    const text = "## Ship\n<!--\n  ## Archive\n-->\nKeep.\n";
+    try {
+      fs.writeFileSync(nodePath.join(root, "guide.md"), text);
+      const ship = spawnSync(process.execPath, [script, "--root", root, "guide.md#ship"], { encoding: "utf8" });
+      expect(ship.status, ship.stderr).toBe(0);
+      expect(ship.stdout).toBe(text);
+      expect(ship.stdout).toBe(resolveAddress(text, ["ship"]).text);
+      const archive = spawnSync(process.execPath, [script, "--root", root, "guide.md#archive"], { encoding: "utf8" });
+      expect(archive.status).toBe(1);
+      expect(archive.stderr).toContain("matches no header");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a shipped Markdown heading line with a long whitespace run in linear time", () => {
+    const root = fs.mkdtempSync(nodePath.join(fs.realpathSync("/tmp"), "openrig-loader-spaces-"));
+    const script = nodePath.join(PLUGIN_ROOT, "skills", "loading-addressable-markdown", "scripts", "resolve-markdown.mjs");
+    const text = `## Ship\nKeep.\n  ## ${" ".repeat(200_000)}\n`;
+    try {
+      fs.writeFileSync(nodePath.join(root, "guide.md"), text);
+      const result = spawnSync(process.execPath, [script, "--root", root, "guide.md#ship"], { encoding: "utf8", timeout: 10_000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe(text);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -381,6 +442,22 @@ describe("openrig-core plugin — hooks (HG-2.6 + HG-2.7)", () => {
     expect(Object.keys(config.hooks).sort()).toEqual([
       "PermissionRequest", "PostCompact", "SessionStart", "Stop", "UserPromptSubmit",
     ]);
+  });
+
+  it("hooks/codex.json's one PermissionRequest handler invokes the pre-review wrapper, with a timeout covering the window cap plus overhead", () => {
+    const content = fs.readFileSync(nodePath.join(PLUGIN_ROOT, "hooks", "codex.json"), "utf-8");
+    const config = JSON.parse(content) as { hooks: Record<string, Array<{ hooks: Array<{ command: string; timeout: number }> }>> };
+    const groups = config.hooks["PermissionRequest"];
+    expect(groups).toBeDefined();
+    const handlers = groups!.flatMap((group) => group.hooks);
+    expect(handlers).toHaveLength(1);
+    expect(handlers[0]!.command).toMatch(/codex-permission-request\.cjs/);
+    expect(handlers[0]!.command).not.toMatch(/activity-relay\.cjs/);
+    // The window's own cap (120s, codex-permission-request.cjs's resolveWindowSeconds) plus overhead:
+    // Codex kills the hook's process group synchronously on its own static timeout (confirmed from
+    // codex-rs/hooks/src/engine/command_runner.rs, tag rust-v0.171.0), so a shorter registered timeout
+    // would truncate the wrapper's own window before it ever gets to withdraw.
+    expect(handlers[0]!.timeout).toBeGreaterThanOrEqual(125);
   });
 
   it("ships refocus as one core feature without a SessionStart refocus registration", () => {

@@ -2,28 +2,30 @@
 
 ## Current runtime
 
-The foundation targets the **0.7.32** fork build. Upstream now handles verified
+Foundation is the local installation behind the `rig` command on this Mac. Its daemon, saved teams and database are separate from the Git checkout.
+
+The foundation targets the **0.8.7** fork build. Upstream now handles verified
 Codex descendants, process start checks, move preconditions, Codex resume and
 fork directories, Pi and OMP executable selection, Pi resume, and Codex hook
 choices. This fork also honors audited directory moves when restoring older
 snapshots and recognizes exact unlabeled Codex JSON relays from this installation.
 
 Check `rig-foundation daemon status` for the service state. After installation,
-`rig-foundation --version` prints `0.7.32 (<commit>)`, naming the
+`rig-foundation --version` prints `0.8.7 (<commit>)`, naming the
 fork commit it was built from. Build and install it from a clean worktree at that
 commit, never from a working checkout:
 
 ```sh
 export PATH=/opt/homebrew/opt/node@22/bin:$PATH
-npm ci && npm run pack:release -- "$out"
-npm install --global --prefix "$HOME/.local/share/openrig/0.7.32-fork-<commit>" "$out"/<cli tarball>
+npm ci && npm run build:package && npm run pack:release -- "$out"
+npm install --global --prefix "$HOME/.local/share/openrig/0.8.7-fork-<commit>" "$out"/<cli tarball>
 ```
 
 `$HOME/.local/bin/rig-foundation` keeps the wrapper shown below with that prefix;
 port, homes and environment are unchanged. To switch builds: run
 `rig-foundation daemon stop` until it confirms `Daemon stopped`, copy the database
 with its `-wal` and `-shm` files and the current wrapper to a dated folder under
-`$HOME/.local/state`, point the wrapper at the new prefix, then start it with
+`$HOME/.local/state`, point the wrapper at the new prefix, then, only when startup and database migration are authorized, start it with
 `rig-foundation daemon start --no-kernel`. To roll back, stop the daemon and put
 the saved wrapper back. Earlier prefixes (including 0.7.22) remain, but a
 database a newer release migrated is not established on an older one, so a

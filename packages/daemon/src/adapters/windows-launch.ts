@@ -1,4 +1,5 @@
 import { windowsArguments } from "./windows-argv.js";
+import { codexRuledBoxPrompt } from "../domain/codex-pane-patterns.js";
 
 /** Parse only the literal word form produced by the runtime command builders.
  * No expansions, operators or substitutions are evaluated or translated. */
@@ -28,7 +29,7 @@ export function parseLiteralLaunchWords(command: string): string[] {
 }
 
 export function powershellQuote(value: string): string {
-  return "'" + value.replace(/'/g, "''") + "'";
+  return "'" + value.replace(/['‘’‚‛]/g, "$&$&") + "'";
 }
 
 /** A script shim must encode its dynamic $args too: PowerShell 5's native
@@ -39,7 +40,9 @@ export function renderWindowsArgvForwarder(executable: string, prefix: readonly 
     + String.raw`  '"' + [regex]::Replace([regex]::Replace([string]$openrigWord, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'` + "\n}\n"
     + `$openrigStart = New-Object System.Diagnostics.ProcessStartInfo\n$openrigStart.UseShellExecute = $false\n`
     + `$openrigStart.FileName = ${powershellQuote(executable)}\n$openrigStart.Arguments = $openrigQuoted -join ' '\n`
-    + `$openrigStart.WorkingDirectory = (Get-Location).ProviderPath\n`
+    // rig.cmd starts PowerShell with -File (no calling line). PowerShell 5 can
+    // misread brackets in that initial directory. In a running shell honor Set-Location.
+    + `$openrigStart.WorkingDirectory = if ($MyInvocation.Line) { (Get-Location).ProviderPath } else { [Environment]::CurrentDirectory }\n`
     + `$openrigChild = [Diagnostics.Process]::Start($openrigStart)\ntry { $openrigChild.WaitForExit(); $global:LASTEXITCODE = $openrigChild.ExitCode } finally { $openrigChild.Dispose() }\n`;
 }
 
@@ -105,6 +108,6 @@ export function hasOnlyWindowsTerminalResponseDraft(content: string): boolean {
   const lines = content.split(/\r?\n/);
   let current = -1;
   for (let i = 0; i < lines.length; i++) if (/^\s*[›>]\s/.test(lines[i]!)) current = i;
-  if (current < 0 || (lines[current + 1] ?? "").trim() !== "") return false;
+  if (current < 0 || ((lines[current + 1] ?? "").trim() !== "" && codexRuledBoxPrompt(lines, current + 1) !== current)) return false;
   return /^\s*[›>]\s*(?:\](?:10|11);rgb:[0-9a-f]{1,4}\/[0-9a-f]{1,4}\/[0-9a-f]{1,4}\\){1,2}\s*$/i.test(lines[current]!);
 }

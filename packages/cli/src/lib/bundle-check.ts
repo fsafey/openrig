@@ -34,11 +34,32 @@ export async function checkBundleFolder(folder: string) {
   const checks: Check[] = [];
   const add = (ruleId: string, status: Check["status"], reason: string, file?: string) => checks.push({ ruleId, status, reason, ...(file ? { path: file } : {}) });
   const result = { standardVersion: "openrig.bundle-standard/v1", checks };
+  const scanCredentialPaths = (root: string): void => {
+    let visitedFiles = 0;
+    let sensitive = 0;
+    try {
+      const walk = (dir: string): void => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (++visitedFiles > 10_000) throw new Error();
+          if (entry.name === ".git" || entry.name === "node_modules") continue; // Not bundle content.
+          const file = path.join(dir, entry.name);
+          if (entry.isSymbolicLink()) { add("credential_paths", "not_checked", "Symlink content was not scanned.", path.relative(root, file)); continue; }
+          if (entry.isDirectory()) walk(file);
+          else if (isSensitivePath(path.relative(root, file))) { sensitive++; add("credential_paths", "finding", isHarnessLoginPath(path.relative(root, file)) ? harnessLoginMessage(path.relative(root, file)) : "Known sensitive filename; exclude credentials from the published folder.", path.relative(root, file)); }
+        }
+      };
+      walk(root);
+      if (!sensitive && !checks.some(c => c.ruleId === "credential_paths")) add("credential_paths", "pass", "No known sensitive filenames in the checked folder (excluding Git metadata/dependencies).");
+    } catch { add("credential_paths", "not_checked", "Folder scan was incomplete (unreadable entry or 10,000-entry bound)."); }
+  };
+  // The filename scan needs only a readable folder, so it still runs when rig.yaml is refused.
   const withoutRig = () => {
-    for (const rule of ["readme_in_docs", "readme_coverage", "referenced_files", "portable_agents", "minimum_versions", "configurations", "credential_paths", "embedded_secrets"]) add(rule, "not_checked", "Requires a readable, valid pod-aware rig.yaml.");
+    for (const rule of ["readme_in_docs", "readme_coverage", "referenced_files", "portable_agents", "minimum_versions", "configurations", "embedded_secrets"]) add(rule, "not_checked", "Requires a readable, valid pod-aware rig.yaml.");
+    if (root !== undefined) scanCredentialPaths(root);
+    else add("credential_paths", "not_checked", "The bundle folder could not be read.");
     return result;
   };
-  let root: string;
+  let root: string | undefined;
   let spec: Record<string, unknown>;
   try {
     root = fs.realpathSync(folder);
@@ -111,7 +132,8 @@ export async function checkBundleFolder(folder: string) {
       if (!manifestPath) { agentFindings++; return; }
       const yaml = fs.readFileSync(manifestPath, "utf8");
       const valid = validateAgentSpecFromYaml(yaml);
-      if (!valid.valid) { agentFindings++; add("portable_agents", "finding", valid.errors.join("; "), path.relative(root, dir)); return; }
+      // No source context leaves wraps resolution unknown; only a structural failure stops the existing file checks.
+      if (valid.valid === false) { agentFindings++; add("portable_agents", "finding", valid.errors.join("; "), path.relative(root, dir)); return; }
       const a = parseYaml(yaml) as { imports?: Array<{ ref?: string }>; resources?: Record<string, unknown> };
       startupFiles(a, dir);
       for (const imp of a.imports ?? []) agent(imp.ref, dir);
@@ -127,7 +149,7 @@ export async function checkBundleFolder(folder: string) {
     } catch { agentFindings++; add("portable_agents", "finding", "Agent manifest could not be read or parsed.", path.relative(root, dir)); }
   };
   for (const pod of spec.pods as Array<{ members: Array<{ agent_ref?: string }> }>) for (const member of pod.members) agent(member.agent_ref);
-  if (!agentFindings) add("portable_agents", "pass", "Declared agent refs/imports resolve inside this folder and their manifests validate.");
+  if (!agentFindings) add("portable_agents", "pass", "Declared agent refs/imports resolve inside this folder and their manifest structure validates; wrapper reference chains are not checked here.");
   if (!checks.slice(beforeReferences).some(c => c.ruleId === "referenced_files")) add("referenced_files", "pass", "Declared docs, startup files and agent resource paths checked for readability.");
 
   try { authoredCompatibility(root); add("minimum_versions", "pass", "Authored minimum versions are absent or correctly shaped."); }
@@ -145,22 +167,7 @@ export async function checkBundleFolder(folder: string) {
     } else add("configurations", "pass", "No alternate configurations declared; the authored team is used.");
   } catch { add("configurations", "finding", "configurations.yaml is unreadable or inconsistent with the authored team.", "configurations.yaml"); }
 
-  let visitedFiles = 0;
-  let sensitive = 0;
-  try {
-    const walk = (dir: string): void => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (++visitedFiles > 10_000) throw new Error();
-        if (entry.name === ".git" || entry.name === "node_modules") continue; // Not bundle content.
-        const file = path.join(dir, entry.name);
-        if (entry.isSymbolicLink()) { add("credential_paths", "not_checked", "Symlink content was not scanned.", path.relative(root, file)); continue; }
-        if (entry.isDirectory()) walk(file);
-        else if (isSensitivePath(path.relative(root, file))) { sensitive++; add("credential_paths", "finding", isHarnessLoginPath(path.relative(root, file)) ? harnessLoginMessage(path.relative(root, file)) : "Known sensitive filename; exclude credentials from the published folder.", path.relative(root, file)); }
-      }
-    };
-    walk(root);
-    if (!sensitive && !checks.some(c => c.ruleId === "credential_paths")) add("credential_paths", "pass", "No known sensitive filenames in the checked folder (excluding Git metadata/dependencies).");
-  } catch { add("credential_paths", "not_checked", "Folder scan was incomplete (unreadable entry or 10,000-entry bound)."); }
+  scanCredentialPaths(root);
   add("embedded_secrets", "not_checked", "Filename checks cannot establish that arbitrary file contents contain no secrets. Review the files before publishing.");
   return result;
 }

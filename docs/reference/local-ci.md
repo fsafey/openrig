@@ -32,13 +32,13 @@ The gate requires a clean committed HEAD and performs these stages without skips
 
 1. Worktree-local dependency installation and dependency-root validation.
 2. Full workspace build and typecheck.
-3. Repository checks and daemon, CLI, TUI and UI package suites.
+3. Repository checks and daemon, CLI, TUI, UI, work-rules and Studio package suites.
 4. Dry-run package inventories for CLI, daemon and TUI, without lifecycle scripts.
 5. Clean installed-package Linux scenarios on the explicitly selected local
    Docker socket: healthy/lost-baton/healthy for fixture and library cases,
    plus addressed transcript and capture scenarios.
 
-The four package suites use the existing macOS network sandbox and process-observation probe,
+The six package suites use the existing macOS network sandbox and process-observation probe,
 with scratch HOME and temporary sockets and no inherited provider configuration.
 For this Apple Silicon macOS host, an unchanged relocated system `ps` was killed
 even outside the sandbox. The runner verifies the scratch copy against `/bin/ps`,

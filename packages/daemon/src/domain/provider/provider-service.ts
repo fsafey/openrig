@@ -136,7 +136,7 @@ export interface ClaudeSeatRelaunch {
    *  what that launch selected and why, on every relaunch that reached the selection. */
   relaunchInPane(rigId: string, logicalId: string, snapshotId: string, opts?: { effort?: string }): Promise<
     | { ok: true; status: "resumed"; warnings: string[]; effort?: LaunchEffortSelection }
-    | { ok: false; effect: "none" | "unknown"; code: string; message: string; effort?: LaunchEffortSelection }>;
+    | { ok: false; effect: "none" | "unknown"; code: string; message: string; warnings?: string[]; effort?: LaunchEffortSelection }>;
 }
 
 /** What would outrank a Claude seat's own token at its next launch (`ClaudeManagedLaunch.credentialPrecedence`). */
@@ -177,9 +177,17 @@ export interface SeatSwitchReport {
   next?: string;
 }
 
+/** #2771: one rig's view of the read model, or why no single rig was picked. */
+export type RigReadModelResult =
+  | { ok: true; model: FourBlockReadModel }
+  | { ok: false; code: "unknown_rig"; message: string }
+  | { ok: false; code: "rig_ambiguous"; message: string; candidates: string[] };
+
 export interface ProviderService {
   /** The ONE four-block read model; the filtered block routes are projections of this. */
   getReadModel(): Promise<FourBlockReadModel>;
+  /** `rig` is an id or a unique active name. Optional so older or stub services answer 503. */
+  getRigReadModel?(rig: string): Promise<RigReadModelResult>;
   /** Resolve the target/seat state at call time (validate-at-use) and return the safety verdict. */
   precheck(input: ProviderPrecheckInput, seatRestart?: SeatRestart, claudeSeat?: ClaudeSeatRelaunch): Promise<PrecheckResult>;
   /** Precheck-gated switch; returns an explicit business outcome (never a transport error). With the seat's restart it

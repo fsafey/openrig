@@ -6,6 +6,7 @@
       "agent-operated-software",
       "agent-operated-workflows",
       "mission-slice-sop",
+      "running-a-service",
       "openrig-cmux",
       "openrig-herdr",
       "loading-addressable-markdown",
@@ -17,7 +18,8 @@
       "delegating-work",
       "context-engineering",
       "openrig-software-factory",
-      "working-with-an-openrig-team"
+      "working-with-an-openrig-team",
+      "setting-up-urgent-texts"
     ],
     "ship_after_fix": [
       "openrig-user",

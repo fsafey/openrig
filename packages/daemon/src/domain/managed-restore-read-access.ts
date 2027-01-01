@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runningShippedContextPacksRoot, runningShippedSpecsRoot } from "./builtin-startup-files.js";
+import { seatMissionsRoot } from "./workspace/project-read.js";
 import { homedir, tmpdir } from "node:os";
 
 export interface RestoreReadContext {
@@ -12,8 +13,13 @@ export interface RestoreReadContext {
   extraInstructionFile?: string | null;
   /** `policies.claude_compaction.preparation_root`: where restore maps go instead of the home's, when set. */
   preparationRoot?: string | null;
+  /** #3245: a seat with launch.claude_sideload off reads its skills by path: these files, and everything under these
+   *  folders (`sideloadOffSkillReads`). */
+  skillReads?: { files: string[]; trees: string[] };
   /** `workspace.root`: the work tree whose chain files (SPEC, NOTES, PROGRESS) the restore reads. */
   workspaceRoot?: string | null;
+  /** `workspace.catalog_path`: the project catalog that names the project this seat works on (seatMissionsRoot). */
+  catalogPath?: string | null;
   /** `topology.root`: the topology tree whose chain files (LEARNED, and the seat's recap and maps) the restore reads. */
   topologyRoot?: string | null;
   /** `context.root`: the context library (with its `system` folder) whose packs the restore's world profile serves. */
@@ -23,7 +29,7 @@ export interface RestoreReadContext {
 }
 
 /** The settings a launch passes so the restore can read the files they name. */
-export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot" | "workspaceRoot" | "topologyRoot" | "contextRoot">;
+export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot" | "workspaceRoot" | "catalogPath" | "topologyRoot" | "contextRoot">;
 
 /** The context packs a managed restore re-enters the world from: the restore skill runs `rig context profile … --situation
  *  post-compaction` and `rig context get onboarding-width`, and a seat then opens the pack files the output names (or that
@@ -58,12 +64,21 @@ function chainFileReads(context: RestoreReadContext): string[] {
   return reads;
 }
 
+/** The mission files of the project this seat works on, read only: everything under that project's missions root
+ *  (seatMissionsRoot), so a seat working elsewhere reads its missions' SPEC, notes and evidence without a native prompt.
+ *  Only that project's missions: not the rest of the workspace, and not another project's. None when no project is chosen. */
+function projectMissionReads(context: RestoreReadContext): string[] {
+  if (!context.workspaceRoot) return [];
+  const root = seatMissionsRoot({ workspaceRoot: context.workspaceRoot, catalogPath: context.catalogPath, session: context.session, cwd: context.cwd });
+  return root ? spellings(root).map(missions => `${missions}/**`) : [];
+}
+
 /** A preparation attempt's map, and the RESTORED note a restore writes beside it, which the next restore reads. */
 const attemptFiles = (folder: string) => [`${folder}/*/RESTORE-MAP.md`, `${folder}/*/RESTORED-*.md`];
 
-/** The configured extra instruction file as the restore request names it: home prefixes expanded, or none when blank. The enforcer's
- *  resolver reads the setting through this too, so the grant and the request name the same file. */
-export function postCompactExtraSetting(value: string | null | undefined, openrigHome?: string | null, userHome = homedir()): string | null {
+/** The configured extra instruction file: home prefixes expanded, project-relative paths anchored to the launch project,
+ *  or none when blank. The resolver, grant and restore request use this same selection before reading the file. */
+export function postCompactExtraSetting(value: string | null | undefined, openrigHome?: string | null, userHome = homedir(), launchProjectDir?: string | null): string | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
   for (const [prefix, base] of [["~", userHome], ["${OPENRIG_HOME}", openrigHome], ["$OPENRIG_HOME", openrigHome]] as const) {
@@ -71,7 +86,7 @@ export function postCompactExtraSetting(value: string | null | undefined, openri
       return path.join(base, trimmed.slice(prefix.length + 1));
     }
   }
-  return trimmed;
+  return launchProjectDir && !path.isAbsolute(trimmed) ? path.resolve(launchProjectDir, trimmed) : trimmed;
 }
 
 /** Read only the selected session's OS user-home variable. Old transports or
@@ -85,35 +100,17 @@ export async function restoreSessionUserHome(terminal: { getSessionEnv?: (sessio
   return undefined;
 }
 
-/** Where Claude's PreCompact hook writes restore packets: the OpenRig home's runtime folder, created owner-only.
- *  OPENRIG_COMPACTION_OUT_ROOT overrides it. The read grant and the enforcer's restore request name it through this, and a
- *  launch whose grant covers it hands it to the seat's hooks in OPENRIG_COMPACTION_PACKET_ROOT. */
+/** Explicit or home fallback packet root. New default packets live in the launch project; retain these grants for older
+ *  pending packets and for users without a writable project. Only an explicit operator root is forwarded at launch. */
 export function compactionPacketRoot(openrigHome: string): string {
   return path.resolve(process.env.OPENRIG_COMPACTION_OUT_ROOT || path.join(openrigHome, "run", "compaction-restore"));
 }
 
-/** The launch variable that names the packet folder a seat's launch grants it reads in. `restore-from-jsonl.mjs` writes
- *  the seat's packets there. A seat without it (launched before packets moved into the OpenRig home, or with no packet
- *  grant) gets them beside its restore maps in its launch project, which it reads without a grant. It's set by the
- *  launch, not a setting, and its value is absolute, so the seat writes where the grant names whatever its working
- *  directory. */
-export const COMPACTION_PACKET_ROOT_ENV = "OPENRIG_COMPACTION_PACKET_ROOT";
-
-/** The packet variable for a launch whose one --settings value, as sent, grants this conversation's packet files in the
- *  packet folder at every spelling; otherwise none. Read from the arguments actually sent: a relaunch that keeps the
- *  running Claude's arguments keeps that Claude's grant, which may predate the folder. A --settings file reads as no
- *  grant, so that seat gets its packets in its launch project, which needs none. */
-export function compactionPacketLaunchEnv(args: readonly string[], context: { openrigHome: string | null | undefined; nativeSessionId: string }): Record<string, string> {
-  if (!context.openrigHome) return {};
-  const at = args.findIndex(arg => arg === "--settings" || arg.startsWith("--settings="));
-  const value = at < 0 ? undefined : args[at] === "--settings" ? args[at + 1] : args[at]!.slice("--settings=".length);
-  let allow: unknown;
-  try { allow = (JSON.parse(value ?? "") as { permissions?: { allow?: unknown } }).permissions?.allow; } catch { return {}; }
-  if (!Array.isArray(allow)) return {};
-  const root = compactionPacketRoot(context.openrigHome);
-  const granted = spellings(root)
-    .every(packets => allow.includes(`Read(/${packets}/${context.nativeSessionId}-*/restore-instructions.md)`));
-  return granted ? { [COMPACTION_PACKET_ROOT_ENV]: root } : {};
+/** Forward an explicit daemon setting separately from the seat's OUT_ROOT, which takes precedence. Resolve in the
+ *  daemon's cwd as before; the writer owns project/home defaults, independent of grants or settings transport. */
+export function compactionPacketLaunchEnv(): Record<string, string> {
+  const explicit = process.env.OPENRIG_COMPACTION_OUT_ROOT;
+  return explicit ? { OPENRIG_COMPACTION_PACKET_ROOT: path.resolve(explicit) } : {};
 }
 
 /** Where restore packets went by default before they moved into the OpenRig home. With no OPENRIG_COMPACTION_OUT_ROOT, a
@@ -123,7 +120,7 @@ const PREVIOUS_PACKET_ROOT = process.platform === "win32" ? path.join(tmpdir(), 
 
 // These are permission patterns, not shell arguments. Keep literal path components
 // literal; the attempt/timestamp segment and the packaged Markdown subtree below are wildcards.
-function literalPath(value: string): string {
+export function literalPath(value: string): string {
   return value.replaceAll(path.sep, "/").replace(/[\\*?\[\]()!{}]/g, "\\$&");
 }
 
@@ -161,13 +158,13 @@ export function withManagedRestoreReads(args: string[], context: RestoreReadCont
 }
 
 /** OpenRig's own Read grants for a managed restore, as permission rules: the files the restore reads and this conversation's
- *  packet files. A launch merges them into its one settings value (above). A continuation, which keeps the running Claude's
+ *  packet files, and the mission files of the project the seat works on. A launch merges them into its one settings value (above). A continuation, which keeps the running Claude's
  *  own arguments, adds them with --allowedTools instead (resumedClaudeArguments), so a seat whose Claude started before a
  *  grant existed gets it too. None without an OpenRig home. */
 export function managedRestoreReadRules(context: RestoreReadContext): string[] {
   if (!context.openrigHome) return [];
   const seat = context.session.replace(/[^a-zA-Z0-9_.@-]/g, "_");
-  const extra = postCompactExtraSetting(context.extraInstructionFile, context.openrigHome, context.userHome);
+  const extra = postCompactExtraSetting(context.extraInstructionFile, context.openrigHome, context.userHome, context.cwd);
   const files = [
     // A restore map may name its original installed role file, else the restore stops at a native Read prompt. Read the
     // package's own Markdown specs, the root seats' role paths are re-anchored to (runningShippedSpecsRoot), without moving
@@ -176,6 +173,11 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     ...contextPackReads(context),
     ...spellings(context.openrigHome).flatMap(home => [
       `${home}/compaction/restore-pending/${seat}.json`,
+      // The complete text this seat's Claude hooks saved when their context was too long for the hook field
+      // (hooks/scripts/context-output.cjs): the restore bridge's beside its marker, the refocus's beside its state file.
+      // Each notice asks the seat to read it, so without these an ordinary-mode seat stops at a native Read prompt.
+      `${home}/compaction/restore-pending/${seat}.json.*.context.txt`,
+      `${home}/refocus/${seat}__*.context.txt`,
       `${home}/plugins/openrig-core/skills/refocusing/SKILL.md`,
       `${home}/plugins/openrig-core/skills/claude-compaction-restore/SKILL.md`,
       `${home}/compaction/post-compact-extra/${seat}.md`,
@@ -188,6 +190,9 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     ...(extra ? spellings(extra) : []),
     ...(context.preparationRoot ? spellings(context.preparationRoot).flatMap(root => attemptFiles(`${root}/${seat}`)) : []),
     ...chainFileReads(context),
+    ...projectMissionReads(context),
+    ...(context.skillReads?.files ?? []).flatMap(file => spellings(file)),
+    ...(context.skillReads?.trees ?? []).flatMap(tree => spellings(tree).map(dir => `${dir}/**`)),
   ];
   // Fresh/fork launches know their own UUID. Never grant the fork parent's or
   // another seat's packet directory; a legacy name is not a packet identity.
@@ -200,4 +205,11 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     }
   }
   return [...new Set(files.map(file => `Read(/${file})`))];
+}
+
+/** #3245: only the skill reads of a seat with launch.claude_sideload off (`sideloadOffSkillReads`), as Read rules: what an
+ *  in-place restart, which keeps the running Claude's other arguments, adds with --allowedTools. */
+export function sideloadOffSkillReadRules(reads: { files: string[]; trees: string[] }): string[] {
+  return [...new Set([...reads.files.flatMap(file => spellings(file)), ...reads.trees.flatMap(tree => spellings(tree).map(dir => `${dir}/**`))]
+    .map(file => `Read(/${file})`))];
 }

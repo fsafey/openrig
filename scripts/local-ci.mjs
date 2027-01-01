@@ -108,7 +108,7 @@ export function localStages(root, scratch, dockerHost, preparePs = prepareLocalP
     command('build', ['npm', 'run', 'build']),
     command('lint', ['npm', 'run', 'lint']),
     command('repo-tests', ['npm', 'run', 'test:repo']),
-    ...['daemon', 'cli', 'tui', 'ui'].map(pkg => test(`test-${pkg}`, ['run', 'test', '-w', `packages/${pkg}`])),
+    ...['daemon', 'cli', 'tui', 'ui', 'work-rules', 'studio'].map(pkg => test(`test-${pkg}`, ['run', 'test', '-w', `packages/${pkg}`])),
     ...['cli', 'daemon', 'tui'].map(pkg => command(`pack-${pkg}`, ['npm', 'pack', '--dry-run', '--ignore-scripts', '--json', '-w', `packages/${pkg}`])),
     command('installed-scenarios', ['bash', 'scripts/run-pr-scenarios.sh', '--local'], { env: { ...env, DOCKER_HOST: dockerHost } }),
   ];

@@ -148,6 +148,7 @@ describe("Chatroom CLI", () => {
         if (url.includes("/chat/watch")) {
           res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" });
           res.write(`data: ${JSON.stringify({ id: "msg-1", sender: "alice", kind: "message", body: "streamed", createdAt: "2026-03-31T10:00:00Z" })}\n\n`);
+          res.write('data: {"sender":"bob","kind":"message","body":"second"}\r\r');
           setTimeout(() => res.end(), 50);
           return;
         }
@@ -215,6 +216,7 @@ describe("Chatroom CLI", () => {
       await makeCmd().parseAsync(["node", "rig", "chatroom", "watch", "my-rig"]);
     });
     expect(logs.join("\n")).toContain("[alice] streamed");
+    expect(logs).toContain("[bob] second");
   });
 
   it("chatroom send with ambiguous rig name shows error with guidance", async () => {
@@ -354,15 +356,21 @@ describe("Chatroom CLI", () => {
     expect(output).toContain("hello");
   });
 
-  it("includes a new message in the default cursor's millisecond regardless of its random suffix", async () => {
+  it.each([
+    { lookupMs: 0, messageMs: 0, arrival: "in the starting millisecond" },
+    { lookupMs: 100, messageMs: 50, arrival: "while resolving the rig" },
+  ])("includes a message arriving $arrival", async ({ lookupMs, messageMs }) => {
     vi.useFakeTimers();
     const now = Date.parse("2026-12-05T00:00:00Z");
     vi.setSystemTime(now);
-    const id = factory(() => 0)(now);
+    const id = factory(() => 0)(now + messageMs);
     const older = { ...chatMessages[0]!, id: factory(() => 0.999999)(now - 1), body: "old message" };
-    const arriving = { ...chatMessages[0]!, id, body: "same millisecond" };
+    const arriving = { ...chatMessages[0]!, id, body: "new message" };
     const get = vi.spyOn(DaemonClient.prototype, "get")
-      .mockResolvedValueOnce({ status: 200, data: rigSummary })
+      .mockImplementationOnce(async () => {
+        vi.setSystemTime(now + lookupMs);
+        return { status: 200, data: rigSummary } as never;
+      })
       .mockImplementation(async (url) => {
         const after = new URL(url, "http://localhost").searchParams.get("after") ?? "";
         return { status: 200, data: [older, arriving].filter((message) => message.id > after) } as never;
@@ -373,7 +381,7 @@ describe("Chatroom CLI", () => {
       ]));
       await vi.advanceTimersByTimeAsync(1000);
       const { logs, exitCode } = await run;
-      expect(logs.join("\n")).toContain("[alice] same millisecond");
+      expect(logs.join("\n")).toContain("[alice] new message");
       expect(logs.join("\n")).not.toContain("old message");
       expect(exitCode).toBeUndefined();
     } finally {

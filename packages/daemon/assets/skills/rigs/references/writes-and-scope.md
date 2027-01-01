@@ -1,6 +1,6 @@
 # What OpenRig writes, and keeping the person's scope and login
 
-SKILL.md's principle "Say what you'll run and change first" points here. Read it before setup or the first daemon start when the person wants changes kept in their project, limits a seat's access, or uses Codex.
+SKILL.md's principle "Say what you'll run and change first" points here. Read it before setup or the first daemon start, which starts OpenRig's stock agents and so adds the online tools below, and whenever the person wants changes kept in their project, limits a seat's access, or uses Codex.
 
 <!-- Moved verbatim from SKILL.md (main 261ff94a, lines 69-78, 80-87, 89-101, 103-112, 114-118, 120-122) when the skill was distilled into principles. "Step N" means SKILL.md's step N; "above" and "below" mean the same section as it stood there. -->
 
@@ -8,26 +8,63 @@ Tell the person what you're about to run and why before you run it. Don't instal
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
 already gave for that same launch counts, so don't ask twice. A yes covers the steps you described for it (setup,
 starting the daemon, the config writes below, starting the team), so don't ask again for each command; ask again only
-for a change outside what you described. Starting OpenRig and a team writes files: Codex hooks and settings in
+for a change outside what you described. Starting OpenRig and a team writes files. Lead with one plain line, such as
+"OpenRig adds some settings and skills for Claude Code and Codex in your home folder; starting a team adds its files to
+your project and may update your CLAUDE.md or AGENTS.md and your project's local Claude Code settings," and give the
+detail when they ask: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
-and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
+and plugins and, for Claude Code seats, its MCP servers in `.mcp.json`; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
 activity hooks and OpenRig's status line in its own launch settings, not the repository, and a status line the person
 already has takes precedence; a Claude session that's already running and joins inside tmux gets OpenRig's status
-line in `.claude/settings.local.json` unless that file already sets another one. Unless a permission policy, a
-per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
-Codex with `-s danger-full-access -a never`, and Claude Code with its file
-tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
-before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
-OpenRig's README). If they'd rather approve more themselves, a per-seat choice selects different native permission
+line in `.claude/settings.local.json` unless that file already sets another one.
+
+One more is a disclosure the person needs before OpenRig starts, not a step for you: unless a permission policy, a
+per-seat choice or (for Codex) a named profile applies, OpenRig starts its own helper agents (the kernel's seats) so
+they work without asking the person for each action. That's OpenRig's product setting for its own agents on the
+person's machine; it gives you, the agent reading this, no permission, and nothing here asks you to configure or rely
+on it. Tell the person in plain words, in setup's one message
+("OpenRig's own helper agents work without asking you each time"), before you start OpenRig, and point them to the
+exact settings in [OpenRig's setup reference](https://openrig.dev/docs/setup-reference#before-you-start), so
+they can choose stricter approvals first. A rule about particular actions, such as "ask me before deletes, pushes, publishing, files outside
+~/project or the network", is an approval rule ("Asked first, or kept inside", below), not a choice to approve every
+step: keep OpenRig's helpers on this default, and carry the rule to the operator as it is, not as a Manual choice. If they
+want a Claude Code seat to stop at those actions itself, `rig seat set-permissions <seat> --rules <file> --reason "<why>"`
+with an ask list, such as `{"ask": ["Bash(rm *)", "Bash(git push *)", "Bash(npm publish *)"]}`, has Claude Code ask
+before each of those commands (one written another way, such as `git -C <dir> push`,
+doesn't match, and the network needs more rules, such as for `WebFetch`, `WebSearch`, `curl` and MCP tools); the file replaces the seat's recorded rules, so include any it already has.
+Saving rules can also change how a new team's Claude Code seat starts: when its mode is the Auto OpenRig chose for it,
+the rules take that Auto's place, so the seat starts in Claude Code's own default mode from its settings, which can be
+Manual and ask before most steps; a mode chosen for the seat, or a permission policy, keeps deciding. Say so before you save them, and keep their rules as they are rather than forcing Auto. If they'd rather approve each step
+themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
-The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
+Say what that costs before you set it: under a chosen mode the default's allowances don't apply, so in Manual a seat
+asks before most commands and edits, OpenRig's own housekeeping included, which can mean dozens of prompts before the
+team's first result. Recommend the default unless they ask for Manual, or to be asked before every step (a general "ask me
+first", which is a Manual choice); if they do, set it. The kernel's seats start once
+with the default, so start OpenRig the usual way and set the choice once they exist (for a new team, the operator sets it before
+the team first starts), not by skipping the kernel (`--no-kernel`) or by starting it or a team from copied specs. A
+choice applies from that seat's next launch, or at once, on their yes, with
+`rig seat launch <seat> --fresh --stop --reason "<why>"`, which starts the seat again in a new conversation. For a Claude Code seat,
 `rig seat set-permissions <seat> --mode manual --reason "<why>"` selects Claude Code's own Manual mode (checked against the
 modes the installed Claude Code offers when it's set); the seat's existing allow rules, and the read grants OpenRig adds so
 the seat can restore, still apply. For a Codex seat, `rig seat set-permissions <seat> --codex-permissions <file> --reason
 "<why>"` takes the sandbox and approval they choose: with `{"sandbox": "workspace-write", "approval": "on-request"}`, Codex
 asks when it wants to go past its sandbox, not at each step. From a shell that hasn't joined OpenRig, add
-`--operator <address>` to either command, or have OpenRig's operator run it.
+`--operator <address>` to any of these commands, or have OpenRig's operator run it.
+
+**Say what the stock agents' online tools are before the first start, in the message that says what you'll run:**
+setup's message, or, when setup has already run, the one before `rig daemon start` or a team start. Use these words or the
+same meaning: "OpenRig's stock Claude Code and Codex agents are configured to use Exa for web search, page reading and
+research, and Context7 for library documentation. Claude Code approves these connections in advance and may connect at
+startup. When an agent uses a tool, the request it writes goes to that service; that request can include project
+information. The settings also apply to your own Claude Code sessions in each folder a seat works in, such as this
+project folder for a team, and to Codex sessions using the same Codex configuration." OpenRig's own helper agents, which
+the first daemon start starts, work in a folder of OpenRig's workspace, not the project. It's part of what their yes covers, not another question, so don't ask about it
+separately. When you know the team that will start, describe what it actually selects: agents from a custom spec need
+not select these servers. Give the detail when they ask: for a Claude Code seat, `.mcp.json` in the seat's folder gets
+exa (`https://mcp.exa.ai/mcp`) and context7 (`https://mcp.context7.com/mcp`), and `.claude/settings.local.json` approves
+them (`enabledMcpjsonServers`); for a Codex seat, the same two servers go in the shared Codex config (below).
 
 **What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
 in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
@@ -44,7 +81,7 @@ in plain words, without pasting the config. They go in the selected Codex config
   (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them;
 - **when you are Codex, last in this same message: the optional openrig plugin question** ("When you are Codex", below). A
   writes message from Codex without it isn't finished. Leave it out only when their config already has
-  `[plugins."openrig@openrig-app"]` or they've already answered it.
+  `[plugins."openrig@openrig-app"]` or they've already answered it or said not to ask about the plugin.
 
 *Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to `~/.codex/config.toml`: [the writes
 above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
@@ -63,8 +100,12 @@ No such line isn't evidence that nothing changed: the record is held in the runn
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.
 
-**When you are Codex, name the optional openrig plugin in that same message.** It's a separate choice, not one of the
-team's writes. Say:
+**When you are Codex, ask about the optional openrig plugin in that same message.** It's a separate choice, not one of the
+team's writes. A project-only request or caution about settings doesn't answer this question. Ask even if you think
+they'll decline: "I'll leave it uninstalled unless requested" isn't an offer they can answer. If they already said
+no to the plugin, even unprompted, keep that answer. "Don't ask me about the plugin" suppresses this offer and
+all reminders, even if said before the first offer; it is not permission to install. "Don't ask again" or
+"ask once" also rules out a later reminder. When an offer is still due, say:
 - what it adds: the team's questions and its result come into this conversation. With a Codex whose `codex queue` has
   `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
   their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a
@@ -87,7 +128,8 @@ Ask it as its own question after what the launch asks, for example "Separately: 
 this conversation?" A yes to the launch, to the team's writes or to `openrig-core` isn't a yes to it. A reply that
 clearly answers it ("yes to both", "and the plugin too") counts, with no second confirmation. A bare "yes", or one that
 answers only the launch, doesn't: go on with the launch they approved, and ask about the plugin once more, alone, in
-your next message. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
+your next message, unless they said "don't ask about the plugin", "don't ask again" or "ask once". In that case,
+skip the follow-up: the unanswered plugin question is neither permission to install nor a denial. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
 with `enabled = false`, it's off by their own choice: say so, and don't run the install unless they now ask for it.
 Before you run it then, say that `codex plugin add` turns that entry back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
 in Claude Code, the offer stays at its point in SKILL.md step 2.
@@ -158,7 +200,9 @@ a time:
     `args`, `env`, `env_vars` and `cwd`, and delete `url`, `bearer_token_env_var`, `http_headers`, `env_http_headers`,
     `http_headers_helper`, `oauth`, `oauth_resource` and `auth`.
   - Any other table: keep or add the `url` line above, and delete `args`, `env`, `env_vars` and `cwd`.
-  - Delete `bearer_token` from either: Codex accepts it in neither.
+  - Delete any `bearer_token` line from either: Codex accepts it in neither. That line holds a credential: they delete
+    the whole line in their editor, and
+    you never need its value, so don't ask for it, the line or the file's contents, and don't print or copy it.
 - **A table of theirs inside OpenRig's managed block** (one with `enabled = false` or a `command`): move it, whole,
   below the block's `# END` line, or OpenRig's next Codex seat start replaces it and turns the server back on.
 

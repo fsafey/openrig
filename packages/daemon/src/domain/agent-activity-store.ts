@@ -1,10 +1,11 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
-import { recordClaudeCompactionReading } from "./compaction-observations.js";
+import { recordClaudeCompactionReading, SUBAGENT_REPORT_EXCLUDED } from "./compaction-observations.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { validateSessionFileFormat } from "./resume-token-validation.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { eventsRewriteCount } from "./event-rewrites.js";
 import { AGENT_RUNNER_HOSTED_PI_RPC, SessionRegistry, physicalSessionName, recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type Database from "better-sqlite3";
@@ -39,6 +40,8 @@ export interface HookActivityInput {
   /** The provider's own session id the hook reports (Claude's session_id). A stated reset is kept only when this is
    *  the seat's own Claude session (its resume token), so a helper on another login can't park the seat's pool. */
   sessionId?: string | null;
+  /** Claude Code's own permission_mode on the hook ("default" is Manual); kept only for a Claude seat's known modes. */
+  permissionMode?: string | null;
 }
 
 export type RecordHookActivityResult =
@@ -88,6 +91,76 @@ interface EventPayloadRow {
 
 /** How many of a node's newest hook records a restart-restore orders by the emitter's own sequence. */
 const SOURCE_ORDER_WINDOW = 200;
+/** How far back an answered-wait read goes at most, in hook records from the newest, and one page of that read. A wait
+ *  that started more records back than the cap counts as none, as an unreadable one. */
+const PERSON_WAIT_READ_CAP = 10_000;
+const PERSON_WAIT_PAGE = 500;
+
+/** The identity of a node's window of newest hook records: how many there are and the seqs at its two ends, read from
+ *  idx_events_node_type_seq alone (no payload is read), plus the count of event rewrites. A node's hook records are
+ *  only appended (which moves the newest end) or rewritten and removed by queue erasure (which notes it). */
+export const WINDOW_KEY_SQL = `SELECT count(*) AS n, min(seq) AS lo, max(seq) AS hi FROM (
+    SELECT seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})`;
+/** Past this many remembered window reads the memo starts over. There is one entry per node, session and read; a
+ *  session entry holds at most SOURCE_ORDER_WINDOW payloads, so this also bounds the memory it can hold. */
+const WINDOW_MEMO_MAX = 512;
+/** The newest record of the window by the emitter's order, for one session when named. */
+const LATEST_BY_SOURCE_ORDER_SQL = `
+        SELECT payload, seq FROM (
+          SELECT payload, seq FROM events
+          WHERE node_id = ? AND type = 'agent.activity'
+          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
+        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
+/** One session's records of the window, newest first by the emitter's order. */
+const SESSION_WINDOW_SQL = `
+      SELECT payload FROM (
+        SELECT payload, seq FROM events
+        WHERE node_id = ? AND type = 'agent.activity'
+        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+      WHERE json_extract(payload, '$.sessionName') = ?
+      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
+
+/** The latest supplied component in the current authenticated run, read by both the activity store and the
+ *  context-usage watchdog. A bad newest sample never selects an older one. */
+export function readRunnerObservation(db: Database.Database, now: Date, nodeId: string, component: keyof RunnerObservations,
+  policy: { freshnessMs: number; runtime?: string }): RunnerObservationRead {
+  const unknown = (reason: RunnerObservationRead["reason"]): RunnerObservationRead => ({ report: null, reason });
+  try {
+    const grants = new ActivityGrantStore(db), active = grants.activeForNode(nodeId);
+    if (!active?.runId) return unknown("no_data");
+    if (policy.runtime !== undefined && active.binding?.runtime !== policy.runtime) return unknown("binding_changed");
+    const standing = grants.standing(active.grantId);
+    if (standing === "unverified") return unknown("binding_unverified");
+    if (standing !== "current") return unknown("binding_changed");
+    const latest = (key: keyof RunnerObservations): RunnerObservation | null => {
+      const row = db.prepare(`SELECT payload FROM events WHERE node_id=? AND type='agent.runner_observation'
+        AND json_extract(payload,'$.runId')=? AND json_extract(payload,'$.family')='observation'
+        AND json_type(payload,?) IS NOT NULL ORDER BY json_extract(payload,'$.sequence') DESC, seq DESC LIMIT 1`)
+        .get(nodeId, active.runId, `$.observations.${key}`) as { payload: string } | undefined;
+      return row ? JSON.parse(row.payload) as RunnerObservation : null;
+    };
+    const report = latest(component);
+    if (!report) return unknown("no_data");
+    const source = grants.get(report.grantId);
+    if (!source || source.nodeId !== nodeId || source.runId !== active.runId || report.generation !== active.generation
+      || (["runtime", "runner", "pane", "panePid"] as const).some(key => source.binding?.[key] !== active.binding?.[key])) return unknown("binding_changed");
+    const tenure = db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id=? AND generation_uuid=?")
+      .get(nodeId, source.generation) as { boot_at: string } | undefined;
+    const sample = Date.parse(report.occurredAt), received = Date.parse(report.receivedAt), nowMs = now.getTime();
+    const boot = tenure ? parseSqliteUtcMs(tenure.boot_at) : NaN;
+    if (!Number.isFinite(sample) || !Number.isFinite(boot) || sample < boot || sample < Date.parse(source.issuedAt)
+      || sample > received || sample > nowMs) return unknown("sample_time_invalid");
+    if (nowMs - sample >= policy.freshnessMs) return unknown("stale");
+    const session = db.prepare("SELECT resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { resume_token: string | null } | undefined;
+    const nativeRefs = [report.observations.session?.nativeRef, latest("session")?.observations.session?.nativeRef];
+    if (session?.resume_token && nativeRefs.some(ref => ref && session.resume_token !== ref)) return unknown("session_mismatch");
+    return { report, reason: null };
+  } catch { return unknown("binding_unverified"); }
+}
 
 export class AgentActivityStore {
   private readonly permissionStops: PermissionStopObservations;
@@ -100,6 +173,13 @@ export class AgentActivityStore {
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
   private readonly isRegisteredOccupantGeneration?: (nodeId: string, generation: string) => boolean;
   private readonly isOccupantContinuedByAdoption?: (nodeId: string, generation: string) => boolean;
+  /** Rows of window reads by read and node, with the window key they were read under. Only rows are kept: occupant,
+   *  freshness and time decisions are made from them on every call. */
+  private readonly windowMemo = new Map<string, { key: string; rows: unknown[] }>();
+  /** latestUnsupersededFinishedTurn's scan of one remembered window (by the rows' identity, so a changed window is scanned
+   *  again): the Stop it found, before the occupant check, which is made on every call. A burst of node reads parses a
+   *  seat's window once instead of once per read. */
+  private readonly finishedTurnScans = new WeakMap<object, AgentActivity | null>();
 
   constructor(deps: AgentActivityStoreDeps) {
     this.db = deps.db;
@@ -244,12 +324,27 @@ export class AgentActivityStore {
       generation,
     });
     activity.turnId = input.turnId ?? null;
+    // A Claude seat at a permission prompt names what it asks about with the constant descriptor its PermissionRequest left
+    // (#2562: "Bash: npm [arguments hidden]", "Bash: details withheld", "Tool: Write"), never the command itself, so a
+    // prompt card can say more than "a prompt". Only an open request from this occupant counts.
+    if (session.runtime === "claude-code" && activity.state === "needs_input"
+      && ((input.hookEvent === "Notification" && input.subtype === "permission_prompt") || input.hookEvent === "PermissionPromptConfirmed")) {
+      const stop = this.getPermissionStopForNode(session.node_id, session.session_name);
+      if (stop.state === "request_observed") activity.evidence = stop.command;
+    }
     if (input.hookAgentId !== undefined) activity.hookAgentId = input.hookAgentId;
+    if (session.runtime === "claude-code" && typeof input.permissionMode === "string" && CLAUDE_PERMISSION_MODES.has(input.permissionMode)) {
+      activity.claudePermissionMode = input.permissionMode;
+    }
     if (input.sourceSequence) activity.sourceSequence = input.sourceSequence;
     if (input.livenessSeconds) activity.livenessSeconds = input.livenessSeconds;
     // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
-    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later.
-    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact";
+    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later. A sub-agent's
+    // compaction runs the seat's hooks with the seat's own session id and names its agent (hookAgentId): it isn't the seat's,
+    // so it makes no reading, and the count and the enforcer's read skip it (SUBAGENT_REPORT_EXCLUDED). With no agent named
+    // (null, or a relay that doesn't send it), it's read as the seat's, as before.
+    const subAgent = typeof input.hookAgentId === "string" && input.hookAgentId.trim() !== "";
+    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact" && !subAgent;
     const ownership = compactReport ? this.compactReportOwnership(session.node_id, input.sessionId) : null;
     if (compactReport && ownership) {
       activity.hookSessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim() : null;
@@ -336,39 +431,7 @@ export class AgentActivityStore {
   /** Latest supplied component in the current authenticated run. A bad newest sample never selects an older one.
    * The reader supplies its existing freshness policy; rotation/adoption can retain facts, a new run cannot. */
   getRunnerObservation(nodeId: string, component: keyof RunnerObservations, policy: { freshnessMs: number; runtime?: string }): RunnerObservationRead {
-    const unknown = (reason: RunnerObservationRead["reason"]): RunnerObservationRead => ({ report: null, reason });
-    try {
-      const grants = new ActivityGrantStore(this.db), active = grants.activeForNode(nodeId);
-      if (!active?.runId) return unknown("no_data");
-      if (policy.runtime !== undefined && active.binding?.runtime !== policy.runtime) return unknown("binding_changed");
-      const standing = grants.standing(active.grantId);
-      if (standing === "unverified") return unknown("binding_unverified");
-      if (standing !== "current") return unknown("binding_changed");
-      const latest = (key: keyof RunnerObservations): RunnerObservation | null => {
-        const row = this.db.prepare(`SELECT payload FROM events WHERE node_id=? AND type='agent.runner_observation'
-          AND json_extract(payload,'$.runId')=? AND json_extract(payload,'$.family')='observation'
-          AND json_type(payload,?) IS NOT NULL ORDER BY json_extract(payload,'$.sequence') DESC, seq DESC LIMIT 1`)
-          .get(nodeId, active.runId, `$.observations.${key}`) as { payload: string } | undefined;
-        return row ? JSON.parse(row.payload) as RunnerObservation : null;
-      };
-      const report = latest(component);
-      if (!report) return unknown("no_data");
-      const source = grants.get(report.grantId);
-      if (!source || source.nodeId !== nodeId || source.runId !== active.runId || report.generation !== active.generation
-        || (["runtime", "runner", "pane", "panePid"] as const).some(key => source.binding?.[key] !== active.binding?.[key])) return unknown("binding_changed");
-      const tenure = this.db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id=? AND generation_uuid=?")
-        .get(nodeId, source.generation) as { boot_at: string } | undefined;
-      const sample = Date.parse(report.occurredAt), received = Date.parse(report.receivedAt), now = this.now().getTime();
-      const boot = tenure ? parseSqliteUtcMs(tenure.boot_at) : NaN;
-      if (!Number.isFinite(sample) || !Number.isFinite(boot) || sample < boot || sample < Date.parse(source.issuedAt)
-        || sample > received || sample > now) return unknown("sample_time_invalid");
-      if (now - sample >= policy.freshnessMs) return unknown("stale");
-      const session = this.db.prepare("SELECT resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1")
-        .get(nodeId) as { resume_token: string | null } | undefined;
-      const nativeRefs = [report.observations.session?.nativeRef, latest("session")?.observations.session?.nativeRef];
-      if (session?.resume_token && nativeRefs.some(ref => ref && session.resume_token !== ref)) return unknown("session_mismatch");
-      return { report, reason: null };
-    } catch { return unknown("binding_unverified"); }
+    return readRunnerObservation(this.db, this.now(), nodeId, component, policy);
   }
 
   /** #3389: the seat's own report of a compaction: the earliest SessionStart hook with source `compact` recorded for it
@@ -395,6 +458,7 @@ export class AgentActivityStore {
                             ORDER BY seq DESC LIMIT 1), 0)
         AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart'
         AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+        AND ${SUBAGENT_REPORT_EXCLUDED}
         AND json_extract(payload, '$.activity.generation') IS NOT NULL
         AND json_extract(payload, '$.activity.eventAt') >= ?
       ORDER BY seq DESC LIMIT 200`).all(nodeId, nodeId, recordedBefore, new Date(input.sinceMs).toISOString()) as EventPayloadRow[];
@@ -431,8 +495,9 @@ export class AgentActivityStore {
    *  prompt hook: then one prompt can't be told from the next. Read in the emitter's order, as the latest hook is. */
   findPermissionPromptStart(input: { sessionName: string; generation: string }): string | null {
     if (!input.generation) return null;
-    const nodeId = this._resolveSession({ sessionName: physicalSessionName(this.db, input.sessionName) })?.node_id;
-    if (!nodeId) return null;
+    const session = this._resolveSession({ sessionName: physicalSessionName(this.db, input.sessionName) });
+    if (!session) return null;
+    const nodeId = session.node_id;
     const rows = this.db.prepare(`
       SELECT payload FROM (
         SELECT payload, seq FROM events
@@ -443,18 +508,98 @@ export class AgentActivityStore {
     let start: AgentActivity | null = null;
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
-      if (!activity || activity.generation !== input.generation) break;
-      const request = activity.rawEvent === "PermissionRequest";
-      if (!request && !(activity.rawEvent === "Notification" && activity.rawSubtype === "permission_prompt")) {
-        if (activity.rawEvent === "PermissionPromptConfirmed") continue;
-        break;
-      }
+      if (!activity || activity.generation !== input.generation || !permissionPromptHook(activity, session.runtime)) break;
+      // A confirmation read from the pane joins the run without starting a prompt.
+      if (activity.rawEvent === "PermissionPromptConfirmed") continue;
       // The nearest request owns every notification after it in the run, however many; with no request before the run's
       // boundary, the newest notification stands for the prompt, so notification-only prompts stay apart.
-      if (request) { start = activity; break; }
+      if (activity.rawEvent === "PermissionRequest") { start = activity; break; }
       start ??= activity;
     }
     return start?.eventAt ?? null;
+  }
+
+  /** How long the seat waited at permission prompts the person has since answered, counting only the part inside
+   *  [sinceMs, untilMs], and when the latest of those waits ended. A wait starts at a hook that shows the seat at a
+   *  permission prompt (permissionPromptHook, as the ladder's "blocked" reads it) and ends at the same occupant's next hook
+   *  that shows it running or idle, or that clears the prompt. A wait still open, one another occupant's hook ends, and a
+   *  request no prompt hook confirmed aren't counted: not knowing isn't an answer. The read covers the whole range, however
+   *  many hooks followed the wait, up to PERSON_WAIT_READ_CAP records back. Null when no answered wait falls inside it. */
+  endedPersonWaits(input: { sessionName: string; sinceMs: number; untilMs: number }): { waitedMs: number; lastEndedAt: string } | null {
+    if (!(input.untilMs > input.sinceMs)) return null;
+    const session = this._resolveSession({ sessionName: physicalSessionName(this.db, input.sessionName) });
+    if (!session) return null;
+    // The waits are reused while the node's window is unchanged (windowRows): a claim that reads stalled is read on every
+    // view. Each call counts them up to its own end.
+    const waits = this.windowRows(`answered-waits:${input.sinceMs}`, session.node_id, null,
+      () => this.answeredWaits(session.node_id, session.runtime, input.sinceMs));
+    let waitedMs = 0;
+    let lastEndedAt: string | null = null;
+    for (const wait of waits) {
+      const counted = Math.min(wait.endMs, input.untilMs) - Math.max(wait.startMs, input.sinceMs);
+      if (counted > 0) { waitedMs += counted; lastEndedAt = wait.endedAt; }
+    }
+    return waitedMs > 0 && lastEndedAt ? { waitedMs, lastEndedAt } : null;
+  }
+
+  /** The node's answered waits that end after sinceMs, in the emitter's order (endedPersonWaits). Read back from the newest
+   *  record past sinceMs, then SOURCE_ORDER_WINDOW records more: a prompt already open there, and records that arrived out
+   *  of order. Not a fixed count of recent records: a claim's anchor stays put while later hooks arrive, and a count would
+   *  let them push an answered wait out of the read. */
+  private answeredWaits(nodeId: string, runtime: string | null, sinceMs: number): Array<{ startMs: number; endMs: number; endedAt: string }> {
+    const page = this.db.prepare(`SELECT seq, payload FROM events WHERE node_id = ? AND type = 'agent.activity' AND seq < ?
+      ORDER BY seq DESC LIMIT ${PERSON_WAIT_PAGE}`);
+    const hooks: Array<{ activity: AgentActivity; generation: string; at: number; order: number; seq: number }> = [];
+    let before = 0, read = 0, cursor = Number.MAX_SAFE_INTEGER;
+    while (before < SOURCE_ORDER_WINDOW && read < PERSON_WAIT_READ_CAP) {
+      const rows = page.all(nodeId, cursor) as Array<{ seq: number; payload: string }>;
+      if (!rows.length) break;
+      for (const row of rows) {
+        cursor = row.seq;
+        read++;
+        const activity = parseActivityPayload(row.payload)?.activity;
+        // As the prompt start reads it: a stored hook with the generation it carried. A record without one can't be tied
+        // to an occupant, so it neither starts nor ends a wait.
+        if (!activity || typeof activity.generation !== "string" || !activity.generation || !activity.eventAt) continue;
+        const at = Date.parse(activity.eventAt);
+        if (!Number.isFinite(at)) continue;
+        if (at < sinceMs) before++;
+        const order = Number(activity.sourceSequence ?? 0);
+        hooks.push({ activity, generation: activity.generation, at, order: Number.isFinite(order) ? order : 0, seq: row.seq });
+      }
+    }
+    // In the emitter's order: its time, then its own sequence, then arrival.
+    hooks.sort((a, b) => a.at - b.at || a.order - b.order || a.seq - b.seq);
+    const waits: Array<{ startMs: number; endMs: number; endedAt: string }> = [];
+    // An open wait: the segments the pane showed, and the one still accruing (`since`, null while the pane can't be read).
+    // It's an answered wait only once the same occupant's clear, running or idle hook ends it; that hook is when it was answered.
+    let open: { generation: string; segments: Array<[number, number]>; since: number | null } | null = null;
+    for (const { activity, generation, at } of hooks) {
+      const state = hookEventState(activity.rawEvent, activity.rawSubtype, runtime, activity.communityRunner === true, activity.piRpc === true);
+      // A Codex request confirmed only because its pane couldn't be read (subtype "unverified") still reads "blocked" to the
+      // ladder, which holds input on unknown. For credit, unknown counts as no wait: it never opens one, and in an open one it
+      // stops the credit without answering it (the seen part counts, the unknown part doesn't). A later shown confirmation
+      // resumes the credit in the same wait.
+      const unverified = activity.rawEvent === "PermissionPromptConfirmed" && activity.rawSubtype === "unverified";
+      if (state === "needs_input" && permissionPromptHook(activity, runtime) === "prompt" && !unverified) {
+        if (!open || open.generation !== generation) open = { generation, segments: [], since: at };
+        else if (open.since === null) open.since = at;
+        continue;
+      }
+      if (!open) continue;
+      if (generation !== open.generation) { open = null; continue; }
+      if (unverified) {
+        if (open.since !== null) { open.segments.push([open.since, at]); open.since = null; }
+        continue;
+      }
+      if (activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
+      if (open.since !== null) open.segments.push([open.since, at]);
+      if (at > sinceMs) {
+        for (const [startMs, endMs] of open.segments) if (endMs > startMs) waits.push({ startMs, endMs, endedAt: activity.eventAt! });
+      }
+      open = null;
+    }
+    return waits;
   }
 
   getLatestForNode(input: {
@@ -469,7 +614,14 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
+    const record = input.order === "source" ? (() => {
+      const newest = this.latestBySourceOrder(nodeId, input.sessionName ?? null);
+      let occupant: string | null | undefined;
+      try { occupant = this.resolveOccupantGeneration?.(nodeId); } catch { occupant = null; }
+      return occupant && newest?.payload?.activity?.generation !== occupant
+        ? this.latestBySourceOrder(nodeId, input.sessionName ?? null, payload => payload?.activity?.generation === occupant) ?? newest
+        : newest;
+    })() : (() => {
       const row = this.db.prepare(
         "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
       ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
@@ -499,7 +651,7 @@ export class AgentActivityStore {
     //      tap's discard-condition change that turns this label into a still-flowing consumer row is a
     //      FOLLOW-ON (verify-demotion) — NOT this fold; in the INTERIM
     //      the unchanged tap still discards it (a bounded regression whose exposure is the mint-race
-    //      transient; mm2 is unaffected — its daemon carries no occupant_tenures table until 0.5.1).
+    //      transient; the other machine is unaffected — its daemon carries no occupant_tenures table until 0.5.1).
     //      Ignorance and evidence get DIFFERENT verdicts; the two paths must not collapse.
     // Gate runs only when a resolver is injected (else legacy clock-only, no label).
     const verdict = this.occupantVerdict(nodeId, activity, referenceTime);
@@ -527,6 +679,13 @@ export class AgentActivityStore {
       stale: false,
       generationProvenance,
     };
+  }
+
+  /** #5208: the newest recent record of a session that `accept` takes, by the emitter's order, or null. A later record of
+   *  another kind (a prompt seen in the pane) doesn't hide it. As recorded: whose it is and how old, the caller judges. */
+  latestRecorded(input: { nodeId: string; sessionName: string | null }, accept: (activity: AgentActivity) => boolean): AgentActivity | null {
+    return this.latestBySourceOrder(input.nodeId, input.sessionName && physicalSessionName(this.db, input.sessionName),
+      (payload) => payload?.activity != null && accept(payload.activity))?.payload?.activity ?? null;
   }
 
   /** Compare accepted event identities for the occupant already verified by the conditional send. */
@@ -567,14 +726,7 @@ export class AgentActivityStore {
    *  skipped, never deciding this one's hold. Throws when the store can't be read, or when a limit may still be in force
    *  but a record that would decide it can't be shown to be this occupant's; the caller reads the seat as unknown then. */
   latestHeldUsageLimit(input: { nodeId: string; sessionName: string; runtime: string }): AgentActivity | null {
-    const rows = this.db.prepare(`
-      SELECT payload FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE json_extract(payload, '$.sessionName') = ?
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).all(input.nodeId, input.sessionName) as EventPayloadRow[];
+    const rows = this.sessionWindow(input.nodeId, input.sessionName);
     let live: string | null = null;
     try { live = this.resolveOccupantGeneration?.(input.nodeId) ?? null; } catch { /* unknown: no record can be shown to be this occupant's */ }
     let uncertain = false;
@@ -584,7 +736,7 @@ export class AgentActivityStore {
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
       if (!activity) continue;
-      const clears = activity.state === "running" || (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared");
+      const clears = providerRecovery(activity) !== null;
       const typed = input.runtime === "codex" ? activity.rawEvent === "at_limit"
         : isClaudeRateLimitHook(input.runtime, activity.rawEvent, activity.rawSubtype);
       if (!clears && !typed) continue;
@@ -634,21 +786,42 @@ export class AgentActivityStore {
   private latestBySourceOrder(nodeId: string, sessionName: string | null,
     accept?: (payload: ReturnType<typeof parseActivityPayload>) => boolean): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
     try {
-      const rows = this.db.prepare(`
-        SELECT payload, seq FROM (
-          SELECT payload, seq FROM events
-          WHERE node_id = ? AND type = 'agent.activity'
-          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
-        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
-        ${accept ? "" : "LIMIT 1"}`).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>;
+      const rows = accept
+        ? this.db.prepare(LATEST_BY_SOURCE_ORDER_SQL).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>
+        : this.windowRows("latest", nodeId, sessionName, () =>
+          this.db.prepare(`${LATEST_BY_SOURCE_ORDER_SQL} LIMIT 1`).all(nodeId, sessionName, sessionName) as Array<EventPayloadRow & { seq: number }>);
       for (const row of rows) {
         const payload = parseActivityPayload(row.payload);
         if (!accept || accept(payload)) return { seq: row.seq, payload };
       }
       return null;
     } catch { return null; } // An unreadable window cannot prove which activity is current.
+  }
+
+  /** One session's records of a node's window, newest first by the emitter's order (SESSION_WINDOW_SQL), remembered
+   *  while the window is unchanged. */
+  private sessionWindow(nodeId: string, sessionName: string): EventPayloadRow[] {
+    return this.windowRows("session", nodeId, sessionName, () =>
+      this.db.prepare(SESSION_WINDOW_SQL).all(nodeId, sessionName) as EventPayloadRow[]);
+  }
+
+  /** The rows `read` returns for a node's window, reused while the window key (WINDOW_KEY_SQL) is unchanged. The key is
+   *  one bounded read of the seq index; the window read it saves reads and orders up to SOURCE_ORDER_WINDOW payloads. */
+  private windowRows<T>(read: string, nodeId: string, sessionName: string | null, load: () => T[]): T[] {
+    // Inside an open transaction a read can see rows a rollback takes back, and a later insert can reuse their seqs.
+    if (this.db.inTransaction) return load();
+    let k: { n: number; lo: number | null; hi: number | null };
+    // A key that can't be read proves nothing about a remembered window: read the window itself, and keep nothing.
+    try { k = this.db.prepare(WINDOW_KEY_SQL).get(nodeId) as typeof k; } catch { return load(); }
+    const key = `${k.n}:${k.lo}:${k.hi}:${eventsRewriteCount()}`;
+    // No session filter and an empty one read differently, so they keep different slots.
+    const slot = `${read}\u0000${nodeId}\u0000${sessionName === null ? "*" : `=${sessionName}`}`;
+    const memo = this.windowMemo.get(slot);
+    if (memo && memo.key === key) return memo.rows as T[];
+    const rows = load();
+    if (this.windowMemo.size >= WINDOW_MEMO_MAX) this.windowMemo.clear();
+    this.windowMemo.set(slot, { key, rows });
+    return rows;
   }
 
   /** The occupant verdict getLatestForNode gives a record (W2a-1, above): a demoted row when the record isn't the
@@ -713,19 +886,11 @@ export class AgentActivityStore {
     const sessionName = physicalSessionName(this.db, input.sessionName);
     const nodeId = input.nodeId ?? this._resolveSession({ sessionName })?.node_id;
     if (!nodeId) return null;
-    const rows = this.db.prepare(`
-      SELECT payload FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE json_extract(payload, '$.sessionName') = ?
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).iterate(nodeId, sessionName) as IterableIterator<EventPayloadRow>;
+    const rows = this.sessionWindow(nodeId, sessionName);
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
       if (!activity) continue;
-      if (activity.state === "running" || activity.state === "needs_input"
-        || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return null;
+      if (providerRecovery(activity) === "any") return null;
       if (activity.rawEvent !== "StopFailure") continue;
       const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
       if ((reason !== "provider_auth_error" && reason !== "provider_billing_error") || activity.reason !== reason) return null;
@@ -736,6 +901,36 @@ export class AgentActivityStore {
         generationProvenance: verdict.provenance };
     }
     return null;
+  }
+
+  /** #5275: the current occupant's newest finished Claude turn (a Stop hook) that no later sign-in or billing failure
+   *  followed, or null. Claude sends StopFailure instead of Stop when a turn ends on an API error, so such a Stop is evidence
+   *  the seat's sign-in works. Walks the same records as latestUnsupersededProviderFailure, newest first by the emitter's
+   *  order: a typed authentication or billing StopFailure ends it, and the Stop must be the live occupant's by
+   *  getLatestForNode's generation rules (an unknown, unresolvable or replaced occupant reads null). Only the node's newest
+   *  SOURCE_ORDER_WINDOW records are read. It isn't aged by the freshness window, so it holds while the seat idles. */
+  latestUnsupersededFinishedTurn(input: { nodeId?: string | null; sessionName: string; now?: Date }): AgentActivity | null {
+    const sessionName = physicalSessionName(this.db, input.sessionName);
+    const nodeId = input.nodeId ?? this._resolveSession({ sessionName })?.node_id;
+    if (!nodeId) return null;
+    const rows = this.sessionWindow(nodeId, sessionName);
+    let found = this.finishedTurnScans.get(rows);
+    if (found === undefined) {
+      found = null;
+      for (const row of rows) {
+        const activity = parseActivityPayload(row.payload)?.activity;
+        if (!activity) continue;
+        if (activity.rawEvent === "StopFailure") {
+          const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
+          if (reason === "provider_auth_error" || reason === "provider_billing_error") break;
+          continue;
+        }
+        if (activity.rawEvent === "Stop" && activity.runtime === "claude-code" && activity.evidenceSource === "runtime_hook") { found = activity; break; }
+      }
+      this.finishedTurnScans.set(rows, found);
+    }
+    if (!found) return null;
+    return "demoted" in this.occupantVerdict(nodeId, found, input.now ?? this.now()) ? null : found;
   }
 
   /** W2a-1 — the dead-tenure verdict: the claim's occupant generation is REGISTERED FOR THIS NODE and
@@ -763,7 +958,7 @@ export class AgentActivityStore {
    *  a positive liveness claim). The STORE delivers the row carrying generationProvenance:"unresolved"
    *  at the ACTIVITY layer; turning that label into a still-flowing CONSUMER row is the tap FOLLOW-ON
    *  (verify-demotion) — the unchanged tap still discards it in the
-   *  INTERIM (a bounded regression, mint-race-transient exposure; mm2 has no occupant_tenures table
+   *  INTERIM (a bounded regression, mint-race-transient exposure; the other machine has no occupant_tenures table
    *  until 0.5.1). Kept DISTINCT from generationMismatch: ignorance and evidence get different verdicts,
    *  and the paths must not collapse — at the store now, and at the tap when the follow-on lands. */
   private generationUnresolved(
@@ -803,11 +998,8 @@ export class AgentActivityStore {
   resolveSession(input: { sessionName?: string | null; nodeId?: string | null; runtime?: string | null }): { sessionId: string; rigId: string; nodeId: string; sessionName: string; runtime: string | null } | null {
     const row = this._resolveSession(input);
     if (!row) return null;
-    // OMP identity is node-scoped so a reused session name on another node can
-    // never receive this seat's resume token. Other runtimes keep main's lookup.
-    const sessionRow = ((row.runtime === "omp" || row.runtime === "omp-tui")
-      ? this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1").get(row.session_name, row.node_id)
-      : this.db.prepare("SELECT id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(row.session_name)) as { id: string } | undefined;
+    const sessionRow = this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(row.session_name, row.node_id) as { id: string } | undefined;
     if (!sessionRow) return null;
     return { sessionId: sessionRow.id, rigId: row.rig_id, nodeId: row.node_id, sessionName: row.session_name, runtime: row.runtime };
   }
@@ -839,20 +1031,78 @@ export class AgentActivityStore {
   }
 }
 
+/** Claude Code's permission modes as its hooks name them; "default" is the mode Claude labels Manual. */
+export const CLAUDE_PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
+
+/** The permission mode a Claude seat's own hooks last reported, from its current occupant only: what Claude actually
+ *  runs in, where the launch plan can only say what was asked for. Null when that occupant hasn't reported one. */
+export function latestClaudePermissionMode(db: Database.Database, nodeId: string): { mode: string; observedAt: string | null } | null {
+  try {
+    const live = (db.prepare("SELECT generation_uuid AS generation FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
+      .get(nodeId) as { generation: string } | undefined)?.generation;
+    if (!live) return null;
+    const row = db.prepare(`SELECT json_extract(payload, '$.activity.claudePermissionMode') AS mode, json_extract(payload, '$.activity.eventAt') AS observedAt
+      FROM events WHERE node_id = ? AND type = 'agent.activity' AND json_valid(payload)
+        AND json_extract(payload, '$.activity.generation') = ? AND json_type(payload, '$.activity.claudePermissionMode') = 'text'
+      ORDER BY seq DESC LIMIT 1`).get(nodeId, live) as { mode: string; observedAt: string | null } | undefined;
+    return row && CLAUDE_PERMISSION_MODES.has(row.mode) ? row : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Whether this occupant's runtime hooks have already reported, read from the node's retained activity. Only a hook
  *  stamped with a generation `fromThisOccupant` accepts counts: an unstamped one can't be told from a previous
- *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report. */
+ *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report.
+ *
+ *  Each distinct text generation the node's runtime hooks reported is offered to `fromThisOccupant`, in generation
+ *  order, until one is accepted. idx_events_runtime_hook_generation (migration 222) holds exactly those rows keyed by
+ *  generation, so each step is one index seek: a node with a long history and no accepted generation costs a few
+ *  seeks rather than a walk of every activity row it ever recorded. */
 export function occupantRuntimeHookRecorded(db: Database.Database, nodeId: string, fromThisOccupant: (generation: string) => boolean): boolean {
-  // SQLite streams DISTINCT generations in seq order through the existing node/type/seq index, so a match can stop early.
-  const rows = db.prepare(`SELECT DISTINCT json_extract(payload, '$.activity.generation') AS generation
-    FROM events WHERE node_id = ? AND type = 'agent.activity'
-      AND json_valid(payload) AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
-      AND json_type(payload, '$.activity.generation') = 'text'
-    ORDER BY seq DESC`).iterate(nodeId) as IterableIterator<{ generation: string }>;
-  for (const row of rows) {
+  const first = db.prepare(RUNTIME_HOOK_FIRST_GENERATION_SQL);
+  const next = db.prepare(RUNTIME_HOOK_NEXT_GENERATION_SQL);
+  for (let row = first.get(nodeId) as { generation: string | null } | undefined; row?.generation != null;
+    row = next.get(nodeId, row.generation) as { generation: string | null } | undefined) {
     if (fromThisOccupant(row.generation)) return true;
   }
   return false;
+}
+
+// The WHERE terms repeat the index's own, so SQLite can use the partial index; INDEXED BY holds it there, since the
+// planner otherwise prefers the node/type/seq index's two equality terms.
+const RUNTIME_HOOK_GENERATION = `json_extract(payload, '$.activity.generation')`;
+const RUNTIME_HOOK_ROWS = `FROM events INDEXED BY idx_events_runtime_hook_generation
+  WHERE node_id = ? AND type = 'agent.activity' AND json_valid(payload)
+    AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
+    AND json_type(payload, '$.activity.generation') = 'text'`;
+const RUNTIME_HOOK_FIRST_GENERATION_SQL = `SELECT MIN(${RUNTIME_HOOK_GENERATION}) AS generation ${RUNTIME_HOOK_ROWS}`;
+const RUNTIME_HOOK_NEXT_GENERATION_SQL = `SELECT MIN(${RUNTIME_HOOK_GENERATION}) AS generation ${RUNTIME_HOOK_ROWS}
+    AND ${RUNTIME_HOOK_GENERATION} > ?`;
+
+/** What a hook says about a permission prompt: the one reading behind the wake ladder's "blocked", the prompt's start and
+ *  the person's answered waits, so the three can't drift apart. "prompt": the hook shows the seat at a permission prompt
+ *  (a `permission_prompt` notification, a prompt confirmed from the pane, or Claude Code's PermissionRequest, which is
+ *  its prompt). "request": another runtime's PermissionRequest, such as Codex's, which is a prompt only once the pane
+ *  confirms it, and which starts the prompt that confirmation joins. Null: not a permission-prompt hook. */
+export function permissionPromptHook(hook: { rawEvent?: string | null; rawSubtype?: string | null } | null | undefined,
+  runtime: string | null | undefined): "prompt" | "request" | null {
+  if (hook?.rawSubtype === "permission_prompt" || hook?.rawEvent === "PermissionPromptConfirmed") return "prompt";
+  if (hook?.rawEvent === "PermissionRequest") return runtime === "claude-code" ? "prompt" : "request";
+  return null;
+}
+
+/** What a hook record says about a seat's provider, the one rule every reader of a provider stop uses (the usage-limit
+ *  and sign-in reads here, and the provider holds a wake waits on): a record of a turn that went on (a tool call, a
+ *  question asked inside a turn, a finished turn) is recovery from any stop, and Codex's "limit cleared" ends a usage
+ *  limit. A submitted prompt only starts a turn: the turn a wake starts is the one that meets the stop again, so its
+ *  start ends nothing, or a provider error's backoff would never grow. */
+export function providerRecovery(activity: Pick<AgentActivity, "state" | "rawEvent" | "rawSubtype">): "any" | "usage_limit" | null {
+  if (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared") return "usage_limit";
+  if (activity.rawEvent === "UserPromptSubmit") return null;
+  if (activity.state === "running" || activity.state === "needs_input"
+    || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return "any";
+  return null;
 }
 
 /** The activity a runtime hook event means, before freshness or generation checks. The one mapping behind
@@ -871,7 +1121,7 @@ export function hookEventState(rawEvent: string | null | undefined, rawSubtype: 
     if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || seatRuntime === "omp-tui" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
     return rawSubtype === "idle_prompt" ? "idle" : "unknown";
   }
-  // The runner posts Stop when its child process exits: nothing is at a prompt, so it isn't idle.
+  // An exit Stop means the process ended, including for a plain community preset's own hooks.
   if (rawEvent === "Stop" && isRunnerExit(rawSubtype, seatRuntime, communityRunner)) return "unknown";
   if (rawEvent === "Stop" || rawEvent === "SessionEnd" || rawEvent === "stop" || rawEvent === "idle") return "idle";
   return "unknown";
@@ -887,11 +1137,11 @@ export function hookPrecedes(a: { eventAt?: string | null; sourceSequence?: numb
   return !!a.sourceSequence && !!b.sourceSequence && a.sourceSequence < b.sourceSequence;
 }
 
-/** The runner's Stop for its child's process exit (`pi_exited`, `omp_exited`), on that runtime's seat. A community app's
- *  `<runtime>_exited` means the same only on a session recorded as launched for a runner; any other seat keeps its
- *  existing reading. */
+/** An exact exit Stop for this seat's runtime. Community presets can post one from their own hooks even without a
+ *  runner; a normal end-of-turn Stop remains idle. */
 export function isRunnerExit(rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false): boolean {
-  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui" || (communityRunner && !!seatRuntime))
+  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui"
+    || isCommunityHarnessRuntime(seatRuntime) || (communityRunner && !!seatRuntime))
     && rawSubtype === `${seatRuntime}_exited`;
 }
 
@@ -913,6 +1163,13 @@ export function latestHookState(activity: AgentActivity | null | undefined, seat
  *  answered it. Shared by the send gate and the wake ladder. */
 export function latestHookWaitsOnPerson(activity: AgentActivity | null | undefined, seatRuntime: string | null): boolean {
   return latestHookState(activity, seatRuntime) === "needs_input";
+}
+
+/** The seat's live occupant ended its latest turn on a sign-in failure (provider_auth_error) that nothing newer superseded:
+ *  it can't act on work until someone signs it in. False when that can't be read: not knowing delivers and reports as
+ *  before. Shared by the stuck sweep and the parked-owner reminder, so neither hands work to a seat that can only fail. */
+export function seatSignedOut(store: Pick<AgentActivityStore, "latestUnsupersededProviderFailure"> | null | undefined, sessionName: string): boolean {
+  try { return store?.latestUnsupersededProviderFailure({ sessionName })?.reason === "provider_auth_error"; } catch { return false; }
 }
 
 export function latestHookPermissionPending(activity: AgentActivity | null | undefined, seatRuntime: string | null): boolean {

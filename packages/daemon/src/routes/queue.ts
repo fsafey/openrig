@@ -1,5 +1,9 @@
+import { isOpenRigSender } from "../lib/pane-envelope.js";
+import { QueueAnswerConversation, parseAnswerConversation, answerQuestionMembership } from "../domain/queue-answer-conversation.js";
 import { createHash } from "node:crypto";
+import { readUsual, USUAL_DAYS } from "../domain/live-usual.js";
 import { shellQuote } from "../adapters/shell-quote.js";
+import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
@@ -14,12 +18,14 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, handoffSuccessorTags, inheritedPlaceTags, namesPlace, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
+import { decideBlocker } from "@openrig/work-rules/queue-decisions";
+import { workItemOf } from "../domain/work-rules-item.js";
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
-import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
-import { conversationIssuedAddress, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
+import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, senderAtEffect, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
+import { conversationIssuedAddress, heldWorkReturnRoute, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
   RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
@@ -30,11 +36,16 @@ import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
-import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { CUSTODY_VERIFIED_PREFIX, resolveStuckSweepIntervalSeconds, sinceLastReopen } from "../domain/queue-stuck-sweep.js";
+import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
+import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
+import { networkRequestRecordedAs, originateNetworkRequest, retiredNetworkWords, type NetworkRequestDeps } from "../domain/network/network-requests.js";
+import { hostForwardAdvisory, hostForwardOf, hostForwardRefusal, noteHostForward, settleHostForward, type HostForward, type HostForwardNote, type HostForwardOutcome, type HostForwardSettlement } from "../domain/queue-host-forwards.js";
+import type { HubConnect } from "../domain/network/hub-client.js";
+import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
-import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
+import { remoteJsonRequest, requestNeverConnected } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, QUEUE_WAIT_MAX_SECONDS_KEY } from "../queue-wait-settings.js";
 import {
@@ -57,16 +68,21 @@ import { listProjects, namesProject, projectCatalogPaths, projectIds as projectI
 import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCatalog, rigFromSession, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import type { WhoamiService } from "../domain/whoami-service.js";
+import { readSeatWorkflowPackets } from "../domain/workflow-seat-packets.js";
+import type { WorkflowRuntime } from "../domain/workflow-runtime.js";
 import type Database from "better-sqlite3";
 import { EraseRefusal, eraseQueue, QUEUE_ROW_RECORD, STAGED_PULL_STATE, keptDestinationLabel, keptSuccessorFields, sameKeptDestination, type EraseAction, type EraseRecord, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
 import { HumanModeService } from "../domain/gateway/human-operating-modes.js";
 import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
-import type { HumanQuestion } from "../domain/human-questions.js";
+import type { HumanQuestion } from "@openrig/work-rules/human-questions";
+import { parseHostBlockerRef } from "@openrig/work-rules/queue-blocker";
+import { isBlockerLive } from "@openrig/work-rules/queue-states";
+import { readRemoteBlocker, remoteBlockerObservation, REMOTE_BLOCKER_PARK_READ_TIMEOUT_MS, type RemoteHostReads } from "../domain/remote-blocker.js";
 import { sharedChannelFor } from "../domain/gateway/participants.js";
 import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
 import { listCommitTransitions } from "../domain/queue-commit-transitions.js";
 import { feedPerspective } from "../domain/feed-perspective.js";
-import { waitForQueueItem } from "../domain/queue-read-wait.js";
+import { waitForAnswerConversation, waitForQueueItem } from "../domain/queue-read-wait.js";
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import { conversationPluginOffer, type CodexConfigChanges } from "../domain/codex-config-changes.js";
@@ -157,6 +173,14 @@ function withRouteNotCarriedTag(tags: string[] | undefined, notCarried: string |
   return [...(tags ?? []).filter(t => t !== RETURN_ROUTE_NOT_CARRIED_TAG), RETURN_ROUTE_NOT_CARRIED_TAG];
 }
 
+/** Where a handoff successor's place tags came from, for its scope check: the source item's (no tags, or none naming a
+ *  place), the caller's, or the caller's with the source's place tags above the named level kept. */
+function handoffScopeSource(given: string[] | null | undefined, sourceTags: string[] | null): Pick<CreateScopeAdvisoryContext, "tagSource" | "keptFromSource"> {
+  if (given == null || !namesPlace(given)) return { tagSource: "inherited" };
+  const kept = inheritedPlaceTags(given, sourceTags);
+  return kept.length > 0 ? { tagSource: "mixed", keptFromSource: kept } : { tagSource: "explicit" };
+}
+
 /** The tags a request gives a row, as this daemon keeps them. A `conversation-key:` tag names a person's own conversation
  *  (slice 15): the openrig plugin's hooks take every address OpenRig issued beside it as that conversation's, and an `auto`
  *  create under it reuses that address (conversationIssuedAddress). Only OpenRig writes it, through the CLI's
@@ -179,6 +203,13 @@ export function crossHostProvenanceTags(existing: string[] | undefined): string[
   const fromHost = `from-host:${osHostname()}`;
   const additions = [CROSS_HOST_TAG, fromHost].filter((t) => !base.includes(t));
   return [...base, ...additions];
+}
+
+/** Whether a row was sent by OpenRig itself: its daemon here, or another host's daemon as `daemon@kernel@<host>` (pushed, or
+ *  pulled and attributed to its entry), such as a watchdog reminder for a seat on this host. Such a row is woken as OpenRig's,
+ *  as the same row created on its own host would be: the seat's guard treats it as an OpenRig notice, not an agent's input. */
+export function sentByOpenRig(sourceSession: string): boolean {
+  return isOpenRigSender(sourceSession.split("@").slice(0, 2).join("@"));
 }
 
 /**
@@ -309,7 +340,48 @@ function earlierHandoffAdvisories(qitemId: string, records: readonly KeptHandoff
   });
 }
 
-export function queueRoutes(): Hono {
+/** #4541: a park whose blocker is blank (as sent, or restored from the park before a claim). It names nothing that can
+ *  finish or be resolved, so only a timed wake brings the row back: the reply says what the row's own waiting view
+ *  reports about one, and says so when it can't tell. Context, not a refusal: the park and its timer stand. */
+export function blankBlockerAdvisory(item: QueueItem) {
+  if (item.state !== "blocked" || typeof item.blockedOn !== "string" || item.blockedOn.trim().length > 0) return null;
+  const backstop = item.waiting?.nextBackstop;
+  const wake = !backstop
+    ? "Whether a timed wake will bring it back could not be established."
+    : backstop.mechanism === NO_TIMED_BACKSTOP
+      ? `No timed wake is set, so nothing brings ${item.qitemId} back to ${item.destinationSession} on its own.`
+      : backstop.mechanism.startsWith("watchdog:")
+        ? `Its timed wake (${backstop.mechanism}) is due ${backstop.dueAt ?? "at a time that could not be established"} and wakes ${backstop.owner}.`
+        : `Whether a timed wake will bring it back could not be established (next backstop: ${backstop.mechanism}).`;
+  return {
+    code: "blank_blocker",
+    qitemId: item.qitemId,
+    blockedOn: item.blockedOn,
+    message: `${item.qitemId} is parked on a blank blocker, which names nothing that can clear it. ${wake} To name what it waits on, park it again with --on <blocker>.`,
+  };
+}
+/** #4868: a park on an untyped name that is not a person and names no queue item on this daemon. The name is kept as a
+ *  legacy gate name, as before, so nothing here resumes the row when that wait ends; a task on another machine has a
+ *  typed gate for it. Context, not a refusal: the park and any timer stand. A missing "qitem-…" id is refused before
+ *  this (blocker_not_found), and a typed gate, a blank blocker or a person keeps its own handling. The update has
+ *  already committed when this reads the blocker, so a failed read leaves the advice out rather than failing the park. */
+export function blockerNoLocalItemAdvisory(repo: QueueRepository, item: QueueItem) {
+  const blockedOn = item.blockedOn;
+  // A blank blocker's advice is blankBlockerAdvisory's, which also says what will wake the row.
+  if (item.state !== "blocked" || typeof blockedOn !== "string" || blockedOn.trim().length === 0) return null;
+  try {
+    // The shared classification of a park's blocker gives this advice for a legacy gate name.
+    const park = decideBlocker(blockedOn, item.qitemId, (id) => { const row = repo.getById(id); return row ? workItemOf(row) : null; },
+      (id) => repo.isPersonAddress(id));
+    if (park.kind !== "admit" || park.advisory?.code !== "blocker_no_local_item") return null;
+    return { code: park.advisory.code, qitemId: item.qitemId, blockedOn, message: park.advisory.message };
+  } catch { return null; }
+}
+
+export function queueRoutes(opts: {
+  /** This daemon's operator bearer (OPENRIG_AUTH_BEARER_TOKEN), which a paired machine holds: its pull lists and acks. */
+  operatorToken?: string | null;
+} = {}): Hono {
   const app = new Hono();
 
   function getRepo(c: { get: (key: string) => unknown }): QueueRepository {
@@ -395,41 +467,118 @@ export function queueRoutes(): Hono {
   /** #2739: a park on an outside condition (external:, fold:, auth:) with no timed wake. That blocker isn't a row that
    *  can finish, so no timer or watchdog will wake the owner: the reply says so and names the two existing ways out.
    *  Read from the row's own waiting view, the one `rig queue show` reports. Context, not a refusal: the park stands. */
-  function parkWithoutWakeAdvisory(item: QueueItem) {
+  function parkWithoutWakeAdvisory(item: QueueItem, check: Awaited<ReturnType<typeof remoteBlockerParkCheck>> = null) {
     if (item.state !== "blocked" || !isTypedGateBlocker(item.blockedOn) || item.waiting?.nextBackstop.mechanism !== NO_TIMED_BACKSTOP) return null;
+    // Another host's item is checked by this daemon, so only a host that can't be reached leaves the owner without a wake.
+    const remote = parseHostBlockerRef(item.blockedOn);
+    const uncheckable = remote && remoteBlockerUncheckable(item, check);
     return {
       code: "park_without_wake",
       qitemId: item.qitemId,
       blockedOn: item.blockedOn,
-      message: `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
+      message: uncheckable
+        ? `No wake is set for this park: OpenRig can't check ${remote.qitemId} on ${remote.hostId} from here until that host's entry can be read through, so nothing wakes ${item.destinationSession} while ${item.qitemId} waits on it. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). ${endRemoteWait(item)}`
+        : remote
+        ? `No wake is set for this park: this daemon checks ${remote.hostId} for ${remote.qitemId} every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes, but there is no timed backstop: nothing wakes ${item.destinationSession} while ${remote.hostId} can't be reached. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). ${endRemoteWait(item)}`
+        : `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
     };
   }
-  /** #4541: a park whose blocker is blank (as sent, or restored from the park before a claim). It names nothing that can
-   *  finish or be resolved, so only a timed wake brings the row back: the reply says what the row's own waiting view
-   *  reports about one, and says so when it can't tell. Context, not a refusal: the park and its timer stand. */
-  function blankBlockerAdvisory(item: QueueItem) {
-    if (item.state !== "blocked" || typeof item.blockedOn !== "string" || item.blockedOn.trim().length > 0) return null;
-    const backstop = item.waiting?.nextBackstop;
-    const wake = !backstop
-      ? "Whether a timed wake will bring it back could not be established."
-      : backstop.mechanism === NO_TIMED_BACKSTOP
-        ? `No timed wake is set, so nothing brings ${item.qitemId} back to ${item.destinationSession} on its own.`
-        : backstop.mechanism.startsWith("watchdog:")
-          ? `Its timed wake (${backstop.mechanism}) is due ${backstop.dueAt ?? "at a time that could not be established"} and wakes ${backstop.owner}.`
-          : `Whether a timed wake will bring it back could not be established (next backstop: ${backstop.mechanism}).`;
+  /** Whether the park check found that this daemon can't read the item's host at all: an ssh or pull-only entry, or an
+   *  unreadable registry. Only about the blocker the row waits on. */
+  function remoteBlockerUncheckable(item: QueueItem, check: Awaited<ReturnType<typeof remoteBlockerParkCheck>>): boolean {
+    return !!check && "unknown" in check && check.unknown.blockedOn === item.blockedOn && check.unknown.failureClass === "host-unresolved";
+  }
+  /** How a wait on another host's item is ended by hand. */
+  const endRemoteWait = (item: QueueItem): string => `To end the wait yourself, run rig queue resolve ${item.qitemId} --decision <evidence>.`;
+  /** Whether a timer or watchdog the owner asked for is armed for this park, as the row's park wake reads it. */
+  function backstopArmed(repo: QueueRepository, qitemId: string): boolean {
+    try {
+      const wake = repo.getParkWakeStatus(qitemId);
+      return (wake?.kind === "timer" || wake?.kind === "watchdog") && wake.live && wake.phase === "armed";
+    } catch { return false; }
+  }
+  /** The registry, bindings and fetch this request reaches other hosts with (a reverse home's included). */
+  function remoteHostReadsOf(c: { get: (key: string) => unknown }): RemoteHostReads {
     return {
-      code: "blank_blocker",
+      loadRegistry: (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry,
+      loadBindings: (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ?? loadLearnedHostBindings,
+      fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
+    };
+  }
+  type RemoteBlockerUnknown = { blockedOn: string; blockerHost: string; failureClass: string; detail: string };
+  /** A park on another host's item (`host:<host>/<id>`) reads that item from its host before the park is written, as a
+   *  local blocker is looked up: an unknown host, no host registry at all, this daemon itself, an item that host doesn't
+   *  have, or one that has closed is refused. An unreadable registry, an ssh or pull-only entry, or a host that gives no
+   *  answer about the item doesn't stop the park: its state is unknown, and this daemon reads it again on its stuck-sweep
+   *  tick. Null for any other blocker. */
+  async function remoteBlockerParkCheck(c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response },
+    blockedOn: unknown): Promise<{ refusal: Response } | { unknown: RemoteBlockerUnknown } | null> {
+    const ref = parseHostBlockerRef(blockedOn);
+    if (!ref) return null;
+    const repo = getRepo(c);
+    const read = await readRemoteBlocker(remoteHostReadsOf(c), ref, { timeoutMs: REMOTE_BLOCKER_PARK_READ_TIMEOUT_MS });
+    const refuse = (code: string, message: string, meta: Record<string, unknown> = {}) =>
+      ({ refusal: errorResponse(c, new QueueRepositoryError(code, message, { rejectedBlocker: blockedOn, blockerHost: ref.hostId, ...meta })) });
+    if (read.kind === "refused") return refuse(read.code, read.message);
+    if (read.kind === "missing") {
+      return refuse("blocker_not_found", `blocked_on names an item host '${ref.hostId}' doesn't have: ${read.detail}. A park must name a live blocker by its full id.`);
+    }
+    if (read.kind === "found" && !isBlockerLive(read.item.state)) {
+      const onward = read.item.state === "handed-off" ? (read.item.successors ?? []).filter((s) => s.destinationSession === read.item.handedOffTo) : [];
+      const hint = onward.length === 1 && isBlockerLive(onward[0]!.state)
+        ? ` It was handed off; to wait on its successor there, park on host:${ref.hostId}/${onward[0]!.qitemId}.` : "";
+      return refuse("blocker_not_live", `blocked_on names a resolved item on host '${ref.hostId}': ${String(blockedOn)} is '${read.item.state}'. A park must name a LIVE blocker — parking on a completed/closed row is a dead-blocker park that never self-clears.${hint}`,
+        { blockerState: read.item.state });
+    }
+    const now = Date.now();
+    const key = String(blockedOn);
+    repo.remoteBlockerObservations.set(key, remoteBlockerObservation(repo.remoteBlockerObservations.get(key), read, now,
+      new Date(now + resolveStuckSweepIntervalSeconds() * 1000).toISOString()));
+    return read.kind === "unknown" ? { unknown: { blockedOn: key, blockerHost: ref.hostId, failureClass: read.failureClass, detail: read.detail } } : null;
+  }
+  /** The park on another host's item stands, but that item's state couldn't be read: the reply says so, when it is checked
+   *  again, and whether a timed wake is armed meanwhile. Only about the blocker the row waits on (a same-id create retry
+   *  returns the stored row, whatever blocker the retry named). */
+  function remoteBlockerUnknownAdvisory(repo: QueueRepository, item: QueueItem, check: Awaited<ReturnType<typeof remoteBlockerParkCheck>>) {
+    if (!check || !("unknown" in check) || item.state !== "blocked" || item.blockedOn !== check.unknown.blockedOn) return null;
+    const { blockerHost, failureClass, detail } = check.unknown;
+    return {
+      code: "remote_blocker_state_unknown",
       qitemId: item.qitemId,
       blockedOn: item.blockedOn,
-      message: `${item.qitemId} is parked on a blank blocker, which names nothing that can clear it. ${wake} To name what it waits on, park it again with --on <blocker>.`,
+      blockerHost,
+      failureClass,
+      detail,
+      message: remoteBlockerUncheckable(item, check)
+        ? `${item.blockedOn} is parked on, but OpenRig can't check that item from here until host '${blockerHost}' can be read through (${failureClass}: ${detail}). This daemon looks at that entry again every ${resolveStuckSweepIntervalSeconds()}s; until then only a wake you set brings ${item.qitemId} back (backstop: ${backstopArmed(repo, item.qitemId) ? "armed" : "none"}). ${endRemoteWait(item)}`
+        : `${item.blockedOn} is parked on, but its state is unknown: host '${blockerHost}' gave no answer about it (${failureClass}: ${detail}). This daemon checks ${blockerHost} again every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes; backstop: ${backstopArmed(repo, item.qitemId) ? "armed" : "none"}.`,
     };
   }
-  /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
+  /** A closed row's note stays in history without notifying anyone; name the recorded close and successor without
+   *  resolving them or claiming current custody. On an open row, another seat's note doesn't wake its owner. When the
    *  owner needs it now, a message or a row of its own reaches them, so the reply says so to whoever wrote the note. It
    *  speaks only about the row's owner: a wait another seat has parked on this row still wakes that seat. Context, not a
-   *  refusal: the note stands, and since it's already written, a read that fails here leaves the reply without the advice
-   *  rather than reporting the note as failed. */
+   *  refusal: the note stands. Unreadable closing history is explicit unknown; an unreadable open-owner check omits its
+   *  advice rather than reporting the already-written note as failed. */
   function noteWithoutWakeAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string) {
+    if (!isBlockerLive(item.state)) {
+      let closing: ReturnType<QueueRepository["closingTransition"]>;
+      try { closing = repo.closingTransition(item.qitemId, item.state); } catch { closing = null; }
+      const successor = ["handed_off_to", "escalation", "superseded"].includes(item.closureReason ?? "")
+        ? item.closureTarget ?? item.handedOffTo : item.state === "handed-off" ? item.handedOffTo : null;
+      return {
+        code: "note_without_wake",
+        qitemId: item.qitemId,
+        closedState: item.state,
+        closedBy: closing?.actorSession ?? null,
+        closedAt: closing?.ts ?? null,
+        ...(successor ? { successor } : {}),
+        message: `${item.qitemId} is closed (${item.state}). ${closing ? `Closed by ${closing.actorSession} at ${closing.ts}.` : "Closing actor and time are unknown."} `
+          + `The note was recorded in its history only; this update notified no one. `
+          + (successor ? `Recorded successor: ${successor} (not checked for reachability or current ownership). ` : "")
+          + 'To reach the closer or successor, check their current address and host, then use rig send <session> "<message>", or rig queue create --destination <session> --summary "<what they need>" --body-file <file>.',
+      };
+    }
     let owner: string | null;
     try { owner = repo.noteLeavesOwnerUnwoken(item.qitemId, actorSession); } catch { return null; }
     if (!owner) return null;
@@ -450,10 +599,10 @@ export function queueRoutes(): Hono {
       code: "conversation_answer_recorded",
       qitemId: item.qitemId,
       message: "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app "
-        + "doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them "
+        + "doesn't already have the plugin, they haven't said no to it or said not to ask about it, and you haven't offered it in this conversation, ask them once no other question to them "
         + "is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; "
         + "in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question "
-        + "(a bare yes to that reply isn't a yes to the plugin: ask once more, alone). After a yes, until it's installed or they say "
+        + "(a bare yes to that reply isn't a yes to the plugin: ask once more, alone, unless they said 'don't ask about the plugin', 'don't ask again' or 'ask once'). After a yes, until it's installed or they say "
         + "not now, end each message to them with its install command.",
     };
   }
@@ -588,8 +737,14 @@ export function queueRoutes(): Hono {
         : err.code === "qitem_not_blocked" ? 409
         : err.code === "qitem_already_terminal" ? 409
         : err.code === "relayed_answer_refused" ? 409
+        // A relay's expect no longer matches the ask (reworded after the caller read it); nothing was written.
+        : err.code === "subject_changed" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
         : err.code === "qitem_state_changed" ? 409
+        // A filing correction: a tag that isn't a filing tag, or one named both ways, is the caller's to fix; a removed tag
+        // the row no longer has means its filing changed since the caller read it (the body carries its tags now).
+        : err.code === "tag_not_removable" || err.code === "tag_add_and_remove" ? 400
+        : err.code === "tags_changed" ? 409
         // OPR.0.4.6.MH3 Q-a: same minted id, different destination/source =
         // caller id-reuse (a bug, not an idempotent retry) — surface as a
         // conflict, never overwrite.
@@ -604,6 +759,7 @@ export function queueRoutes(): Hono {
         // the source meanwhile; surfaced, never overwritten.
         : err.code === "cross_host_close_conflict" ? 409
         : err.code === "unknown_destination_rig" ? 400
+        : ["return_route_seat_unavailable", "return_route_identity_unknown", "destination_seat_unavailable", "destination_identity_unknown"].includes(err.code) ? 409
         : err.code === "human_registry_unavailable" ? 400
         : err.code === "human_route_fields_required" ? 400
         : err.code === "invalid_human_notification" ? 400
@@ -612,6 +768,7 @@ export function queueRoutes(): Hono {
         : err.code === "reply_to_not_found" ? 400
         : err.code === "invalid_human_questions" ? 400
         : err.code === "late_answer_refused" ? 400
+        : err.code === "answer_conversation_refused" ? 400
         // OPR.0.4.6.WF3 FR-6: the frontier close-path guard — operator
         // misuse of a queue verb on a live workflow packet; structured
         // 400 with the what/why/fix message, never a 500.
@@ -800,6 +957,134 @@ export function queueRoutes(): Hono {
     };
   }
 
+  /** A destination given whole as an agent address (an MCP tool, or any caller that doesn't split it): split once here, by
+   *  the CLI's rule, so the same address means the same thing from every client. `pod-seat@rig@location` is `pod-seat@rig`
+   *  at host L, and a fourth part names the network. A human seat and a two-part destination are left as they are. A host
+   *  given beside the address must be its location, which is then taken once. The location came from an address, so it's a
+   *  location, not a --host choice (`hostExplicit` false), unless the caller said --host itself. Five or more parts, or an
+   *  empty part, isn't an address, and nothing is written. Mutates the body's destination field and its envelope; a refusal
+   *  is returned. */
+  function splitWholeAddress(body: { hostId?: unknown; networkId?: unknown; hostExplicit?: unknown }, field: "destinationSession" | "toSession"): { error: string; message: string } | null {
+    const destination = (body as Record<string, unknown>)[field];
+    if (typeof destination !== "string" || isHumanSeatSessionRef(destination)) return null;
+    const parts = destination.split("@");
+    if (parts.length < 3) return null;
+    if (parts.length > 4 || parts.some((part) => part === "")) {
+      return { error: "invalid_host_qualified_destination", message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network. Nothing was written.` };
+    }
+    if (body.hostId !== undefined && body.hostId !== parts[2]) {
+      return { error: "host_qualifier_conflict", message: `host '${String(body.hostId)}' conflicts with the destination '${destination}', whose location is '${parts[2]}': name one. Nothing was written.` };
+    }
+    (body as Record<string, unknown>)[field] = `${parts[0]}@${parts[1]}`;
+    body.hostId = parts[2];
+    body.hostExplicit = body.hostExplicit === true;
+    if (parts.length === 4) body.networkId = parts[3];
+    return null;
+  }
+
+  /** Where a queue destination `x@rig@L` (or `x@rig@L@<network>`) goes when it's a network matter, decided here from
+   *  the parts the CLI sends out of band (`hostId` L, `networkId`), never from a string parsed again. In order: L is
+   *  this machine; L is a registry entry's known machine id (its hostId or a learned binding); L is only a registry
+   *  entry's alias id; anything else. A network location is reached only through the sender seat's own node's active
+   *  binding, from the authenticated sender, never a claimed source or another seat's binding: an alias-only L is then
+   *  refused, since it might name another machine on the network, and an unknown L goes to the network. A sender with no
+   *  network binding keeps today's paths (an alias route, or the unknown-host words). `@<network>` must be that
+   *  binding's network. `pass` is today's path, unchanged. `explicit` is the envelope's `hostExplicit`: true for --host,
+   *  false for a location taken from an address. */
+  function queueNetworkRow(c: Context, input: { destination: string; hostId: string; networkId: unknown; explicit: unknown; sender: string; verified: boolean }):
+    { kind: "pass"; notice?: string; hostId?: string } | { kind: "network"; binding: NetworkBinding; network: string; address: string } | { kind: "refused"; response: Response } {
+    const refuse = (error: string, message: string, status: 400 | 409 = 409) => ({ kind: "refused" as const, response: c.json({ error, message }, status) });
+    const networkId = typeof input.networkId === "string" && input.networkId.trim() ? input.networkId.trim() : null;
+    // --host is the explicit transport selector: it routes to that registry host, and nothing here refuses or reroutes
+    // it, so nothing here is read for it either (a forwarding daemon can have no queue of its own). An older CLI sends
+    // its --host with no hostExplicit at all, so a host with no flag is read as --host too, and keeps reaching the host
+    // it names. Only an address carries a network id, so a host beside one is a location unless it says --host.
+    const explicit = input.explicit === true || (input.explicit !== false && networkId === null);
+    if (explicit && networkId === null) return { kind: "pass" };
+    // The bindings are read only where a row needs them, and a daemon with no queue (or a database from before the
+    // network) has none.
+    const repo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    const bindings = repo ? new NetworkBindingStore(repo.db, networkHome(c)) : null;
+    let own: NetworkBinding | null = null;
+    // The sender's own node's binding, never one an address names (find's last step).
+    try { own = input.verified && bindings ? bindings.ofSeat(input.sender) : null; } catch { own = null; }
+    if (own && own.state !== "active") own = null;
+    const anyBound = (): boolean => { try { return !!bindings && bindings.active().length > 0; } catch { return false; } };
+    const address = `${input.destination}@${input.hostId}`;
+    if (networkId !== null) {
+      if (!own) return refuse("not_connected", `${input.sender} isn't connected to a network, so it can't send to ${address}@${networkId}: rig network connect ${input.sender}.`);
+      if (own.networkId !== networkId) {
+        return refuse("crossing_networks", retiredNetworkWords(address, networkId, input.sender, own.networkId)
+          ?? `${address}@${networkId} names the network ${networkId}, but ${input.sender} is on ${own.networkId ?? "a network the hub hasn't named yet"}: crossing networks isn't supported yet. Nothing was sent.`);
+      }
+    }
+    if (resolvesToLocalHost(input.hostId, getSelfHostId())) return { kind: "pass" };
+    // --host is the explicit transport selector: it routes to that registry host, and nothing here refuses or reroutes it.
+    if (explicit) return { kind: "pass" };
+    // The request's one registry read, shared with the forward that follows (withOneRegistryRead), so the route chosen here and
+    // the host it's sent to are the same entry.
+    const once = withOneRegistryRead(c);
+    const registry = (once.get("hostRegistryLoader") as () => ReturnType<typeof loadHostRegistry>)();
+    // An unreadable registry decides nothing here: today's path says so. No hosts.yaml at all is a machine with no hosts,
+    // which is known: its locations are the network's.
+    if (!registry.ok && !registry.missing) return { kind: "pass" };
+    const learned = (once.get("hostBindingsLoader") as () => ReturnType<typeof loadLearnedHostBindings>)();
+    const known = registry.ok ? registry.registry : { hosts: [], pullReceivers: [] };
+    const entries = allRegistryEntries(known);
+    // An entry's machine id: its declared hostId, else a learned one the forward itself would route by (eligibleQueueBindings:
+    // still matching its entry, with no recorded conflict). A stale or conflicted learning is no evidence either way here.
+    const eligible = eligibleQueueBindings(known, learned);
+    const knownId = (entry: { id: string; hostId?: string }) => entry.hostId ?? eligible[entry.id]?.hostId ?? null;
+    const alias = entries.find((entry) => entry.id === input.hostId);
+    // Among the entries whose machine id the location is (one machine can be listed twice, say an ssh and an http entry),
+    // resolveHost's own order: the entry whose own id is also the location, then a declared hostId, then a learned one.
+    const machine = entries.filter((entry) => knownId(entry) === input.hostId);
+    const canonical = machine.find((entry) => entry === alias) ?? machine.find((entry) => entry.hostId === input.hostId) ?? machine[0];
+    if (canonical) {
+      // The location is that entry's machine. The forward resolves its token alias-first, so only where another entry's
+      // alias spells the same word does the token become the chosen entry's own id: the work goes to the machine the
+      // location names. An entry whose alias is the location and which is that machine is the one the person named.
+      return alias && alias !== canonical ? { kind: "pass", hostId: canonical.id } : { kind: "pass" };
+    }
+    if (alias) {
+      const id = knownId(alias);
+      // Its machine id isn't known: it's delivered through that registered host (uncertainty delivers), and said so where
+      // it could be mistaken for a machine on a network: on a machine that's on one. Elsewhere there's nothing to say.
+      if (!id) {
+        if (!anyBound()) return { kind: "pass" };
+        return { kind: "pass", notice: `Sent through your registered host '${input.hostId}'. Its machine id isn't known yet, so OpenRig can't confirm it's the machine '${input.hostId}' on your network. To choose it explicitly, use --host ${input.hostId}. To learn its id, run rig host doctor ${input.hostId}.` };
+      }
+      // Known to be another machine: from a seat on a network, the location might be a machine there, so it's refused.
+      // Without a binding it takes the alias route, and the answer says which machine that is.
+      if (!own) {
+        return { kind: "pass", notice: `Sent through your registered host '${input.hostId}', which is the machine '${id}', not a machine named '${input.hostId}'. To reach a different machine, use its address ${input.destination}@<machine id>.` };
+      }
+      return refuse("alias_not_a_location", `'${input.hostId}' is your alias for the machine '${id}', not the machine '${input.hostId}'. Send there with --host ${input.hostId}, or use its address ${input.destination}@${id}.`);
+    }
+    if (own) {
+      const parts = input.destination.split("@");
+      if (parts.length !== 2 || parts.some((part) => !part)) return refuse("invalid_destination", `'${address}' isn't an agent's address: pod-seat@rig@location.`, 400);
+      return { kind: "network", binding: own, network: own.networkId ?? "", address };
+    }
+    // No seat of the sender's is on a network. When another seat here is, the sender is the one that isn't connected.
+    return anyBound() ? refuse("not_connected", `${input.sender} isn't connected to a network: rig network connect ${input.sender}. '${input.hostId}' isn't a host this machine knows, so ${address} could only be reached through the network.`) : { kind: "pass" };
+  }
+  /** The OpenRig home holding the network's private files, and the hub connection, for a network create. */
+  const networkHome = (c: Context): string => (c.get("networkHome" as never) as string | undefined) ?? OPENRIG_HOME;
+  const networkConnect = (c: Context): HubConnect | undefined => c.get("networkHubConnect" as never) as HubConnect | undefined;
+  /** A handoff to a network address: the hub has no handoff, so it's refused in words, and nothing is created or closed. */
+  const NETWORK_HANDOFF = (address: string) => `A handoff across the network isn't supported yet. Nothing was created or closed, and this work stays with its current owner. To ask that seat for something, create a request there with rig queue create --destination ${address}. That doesn't move this work.`;
+  /** A forwarded write's answer with a notice beside it, for a route the person should know was chosen. */
+  const withNotice = async (res: Response, notice: string | undefined): Promise<Response> => {
+    if (!notice) return res;
+    let data: unknown;
+    try { data = await res.clone().json(); } catch { return res; }
+    if (!data || typeof data !== "object" || Array.isArray(data)) return res;
+    const headers = new Headers(res.headers);
+    headers.delete("content-length");
+    return new Response(JSON.stringify({ ...(data as Record<string, unknown>), notice }), { status: res.status, headers });
+  };
+
   async function forwardQueueWrite(
     c: {
       get: (key: string) => unknown;
@@ -815,7 +1100,9 @@ export function queueRoutes(): Hono {
     extraHeaders: Record<string, string> = {},
   ): Promise<
     | { ok: true; payload: unknown; status: number }
-    | { ok: false; response: Response }
+    /** `neverConnected`: the connection was never made (requestNeverConnected), so nothing reached that host. It's for this
+     *  daemon's own bookkeeping only: the answer reads as unreachable either way. */
+    | { ok: false; response: Response; neverConnected?: true }
   > {
     const registryLoader =
       (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ??
@@ -867,7 +1154,7 @@ export function queueRoutes(): Hono {
           "indeterminate",
         );
       case "network":
-        return fail(res.detail, "unreachable", res.status, res.outcome);
+        return { ...fail(res.detail, "unreachable", res.status, res.outcome), ...(requestNeverConnected(res) ? { neverConnected: true as const } : {}) };
       case "http":
         // The origin refused (its own validation/auth/conflict) — its
         // structured error rides through; NO fake success.
@@ -876,6 +1163,38 @@ export function queueRoutes(): Hono {
           res.status === 401 || res.status === 403 ? "auth-failed" : "remote-error",
           res.status,
         );
+    }
+  }
+
+  /** What a forwarded create's result says happened on the receiving host: `delivered`, its answer names the row it made;
+   *  `unknown`, it may have made one (no answer, an interrupted one, an answer naming no row, or a server error, which can
+   *  come after its create committed, since the create route's own work after the write runs in the same handler); `refused`,
+   *  it made nothing (a definite refusal, a 4xx for validation, authentication or conflict, or a send stopped here before it
+   *  left: the registry, the host's resolution or its credential). */
+  async function forwardedCreateOutcome(fwd: Awaited<ReturnType<typeof forwardQueueWrite>>):
+    Promise<{ outcome: "delivered"; remoteQitemId: string } | { outcome: Exclude<HostForwardOutcome, "delivered">; detail: string }> {
+    const made = fwd.ok && isObjectRecord(fwd.payload) && typeof fwd.payload.qitemId === "string" ? fwd.payload.qitemId : null;
+    if (made) return { outcome: "delivered", remoteQitemId: made };
+    const answer = fwd.ok ? null : await fwd.response.clone().json().catch(() => null) as { failureClass?: string; outcome?: string; detail?: string; error?: string; remoteStatus?: number } | null;
+    const serverError = answer?.failureClass === "remote-error" && typeof answer.remoteStatus === "number" && answer.remoteStatus >= 500;
+    const unknown = fwd.ok || answer?.failureClass === "unreachable" || answer?.outcome === "indeterminate" || serverError;
+    return { outcome: unknown ? "unknown" : "refused", detail: fwd.ok ? "the receiver's answer named no row" : (answer?.detail ?? answer?.error ?? "refused") };
+  }
+
+  /** Whether a host token names an entry in this daemon's registry now, as a push resolves it (its id, a declared hostId or
+   *  a learned binding the forward would route by), read afresh since it only says where a row can be read. No hosts.yaml
+   *  at all is a machine with no hosts; null when the registry can't be read. */
+  function hostRegisteredHere(c: { get: (key: string) => unknown }, token: string): boolean | null {
+    try {
+      const registryLoader =
+        (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+      const reg = registryLoader();
+      if (!reg.ok) return reg.missing ? false : null;
+      const bindingsLoader =
+        (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ?? loadLearnedHostBindings;
+      return resolveHost(reg.registry, token, eligibleQueueBindings(reg.registry, bindingsLoader())).ok;
+    } catch {
+      return null;
     }
   }
 
@@ -1051,7 +1370,7 @@ export function queueRoutes(): Hono {
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
     const carriedRoute = source.returnRoute ? hostQualifiedRoute(source.returnRoute) : null;
     const routeNotCarried = source.returnRoute && !carriedRoute ? routeNotCarriedMessage(source.returnRoute) : null;
-    const effectiveTags = withRouteNotCarriedTag(body.tags ?? source.tags ?? undefined, routeNotCarried);
+    const effectiveTags = withRouteNotCarriedTag(handoffSuccessorTags(body.tags, source.tags) ?? undefined, routeNotCarried);
     const forwardBody: Record<string, unknown> = {
       qitemId: successorId,
       // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon IS the origin,
@@ -1162,8 +1481,10 @@ export function queueRoutes(): Hono {
         // A successor kept under the target's own id is confirmed by the target's answer: recorded with the close, in its
         // transaction (once), so the custody checks, which derive the successor id, don't call the close dangling.
         const custodyNote = `${CUSTODY_VERIFIED_PREFIX} ${answeredTarget} (the successor ${hostId} answered with, under its own id there)`;
-        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it.
-        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId && !repo.listTransitions(source.qitemId).some((t) => t.transitionNote === custodyNote);
+        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it. Once per
+        // closure: a note from before the row was last reopened confirmed an earlier close, as the relay retirement reads it.
+        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId
+          && !sinceLastReopen(repo.listTransitions(source.qitemId)).some((t) => t.transitionNote === custodyNote);
         closed = repo.closeCrossHostHandoffSource({
           ...(needsCustodyNote ? { preCloseNote: custodyNote } : {}),
           qitemId: source.qitemId,
@@ -1242,7 +1563,7 @@ export function queueRoutes(): Hono {
       : null;
     const scopeAdvisory = scopeCheck ? toCreateScopeAdvisory(scopeCheck, {
       verb: terminalState === "done" ? "handoff-and-complete" : "handoff",
-      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
+      ...(hasAcceptedTags && acceptedTagsMatchRequest ? handoffScopeSource(body.tags, source.tags) : { tagSource: "unknown" as const }),
       delivery,
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
@@ -1289,10 +1610,10 @@ export function queueRoutes(): Hono {
   }
   function createSuccessorInProcess(c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response }) {
     return async (forwardBody: Record<string, unknown>): Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> => {
-      // wakeTrigger, gatewayInbound and wakeWindow are internal (set in this process); a forwarded body never carries them.
+      // creatorQitemId, wakeTrigger, gatewayInbound and wakeWindow are internal (set in this process); a forwarded body never carries them.
       // This path only finishes a self-forward already begun on this host, so its successor wakes at once, as before
       // (#4490). A handoff forwarded to another host reaches that host's create route, which marks it there.
-      const { wakeTrigger: _internal, gatewayInbound: _gateway, wakeWindow: _window, ...input } = forwardBody as unknown as QueueCreateInput;
+      const { creatorQitemId: _creator, wakeTrigger: _internal, gatewayInbound: _gateway, wakeWindow: _window, ...input } = forwardBody as unknown as QueueCreateInput;
       const refusal = createInputRefusal(c, input.sourceSession, input);
       if (refusal) return { ok: false, response: refusal };
       try {
@@ -1330,8 +1651,15 @@ export function queueRoutes(): Hono {
       hostId: text(sent.hostId) });
   }
 
+  /** A route the create chose that the person should know about (queueNetworkRow's notice) rides beside its answer. */
+  async function noticeCreateOutcome(c: Context, next: () => Promise<void>): Promise<void> {
+    await next();
+    const notice = c.get("queueRouteNotice" as never) as string | undefined;
+    if (notice && c.res.status < 400) c.res = await withNotice(c.res, notice);
+  }
+
   // POST /create
-  app.post("/create", traceCreateOutcome, async (c) => {
+  app.post("/create", traceCreateOutcome, noticeCreateOutcome, async (c) => {
     const body = await c.req.json<{
       qitemId?: string;
       sourceSession?: string;
@@ -1351,6 +1679,7 @@ export function queueRoutes(): Hono {
       humanDetail?: string | null;
       replyTo?: string | null;
       humanQuestions?: HumanQuestion[] | null; // shape validated by the repository (invalid_human_questions)
+      answerConversation?: unknown;
       lateAnswerRecipient?: unknown; // supplied by the authenticated local MCP adapter from its grant
       summary?: string | null;
       evidenceRef?: string | null;
@@ -1363,12 +1692,15 @@ export function queueRoutes(): Hono {
       returnRoute?: string;
       /** How a route carried from another host was established there. */
       returnRouteBasis?: string;
+      /** `self`: the caller's own address as the route, only when the create names none and inherits none. */
+      returnRouteFallback?: string;
     }>().catch(() => ({} as never));
     // #3269: the create body exactly as it arrived, before anything here adjusts it: a push records its digest, the same
     // digest a pull of the sender's staged copy carries, so a pull from the same sender matches only an identical item.
     const receivedBody = JSON.stringify(body);
 
     body.tags = keptConversationKeys(c, body.tags);
+    { const split = splitWholeAddress(body, "destinationSession"); if (split) return c.json(split, 400); }
     // The return route, when the caller asks for one: `auto` issues a conversation address (the one the conversation this
     // create names by its key was already issued, else one from this create's id, so an exact retry issues the same one),
     // `self` takes the caller's own identity, and anything else is an address the caller named. Absent, the create is
@@ -1390,7 +1722,7 @@ export function queueRoutes(): Hono {
     const derived = requireSenderIdentity(c, { verb: "queue create", bodyClaim: body.sourceSession });
     const identity: typeof derived = !derived.ok && issued ? { ok: true, session: issued, provenance: "claimed:v1" } : derived;
     if (!identity.ok) return identity.response;
-    const sourceSession = identity.session;
+    let sourceSession = identity.session;
     c.set("refusalSource" as never, sourceSession as never); // read by traceCreateOutcome
     let route: { address: string; basis: ReturnRouteBasis } | null = requestedRoute === undefined ? null
       : requestedRoute === "auto" ? { address: issued!, basis: derived.ok ? "issued" : "issued-actor" }
@@ -1421,12 +1753,20 @@ export function queueRoutes(): Hono {
     // branch is a no-op without hostId).
     const refusal = createInputRefusal(c, sourceSession, body);
     if (refusal) return refusal;
-    const recorded = resolveQueueWriterIdentity(c, identity);
+    let recorded = resolveQueueWriterIdentity(c, identity);
     const lateAnswerRecipient = body.lateAnswerRecipient;
     if (lateAnswerRecipient !== undefined && (recorded.identityPrincipal === null
       || typeof lateAnswerRecipient !== "string" || !/^[a-z0-9][a-z0-9._-]*@external$/.test(lateAnswerRecipient)
       || (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())))) {
       return c.json({ error: "late_answer_refused", message: "A late answer needs an authenticated local caller with a registered person." }, 400);
+    }
+
+    let answerConversation;
+    try { answerConversation = parseAnswerConversation(body.answerConversation); }
+    catch (error) { return errorResponse(c, error); }
+    if (answerConversation && (!recorded.identityPrincipal || recorded.identityProvenance !== "principal:v1"
+      || (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())))) {
+      return c.json({ error: "answer_conversation_refused", message: "An answer conversation needs an authenticated local caller." }, 400);
     }
 
     const parkRequested = body.blockedOn != null || body.wakeAfterSeconds != null;
@@ -1438,6 +1778,113 @@ export function queueRoutes(): Hono {
     // at-least-once + idempotent: the FORWARDING daemon MINTS the qitemId
     // before the first forward (Q-a) so every retry carries the same id. No
     // local row is ever written on the cross-host path.
+    // A destination at a location this machine has no host for goes to the network, through the sender's own binding,
+    // as a network request (create only): its local item is the request's, and the answer comes back to it.
+    const networkRow = typeof body.hostId === "string" && typeof body.destinationSession === "string"
+      ? queueNetworkRow(c, { destination: body.destinationSession, hostId: body.hostId, networkId: (body as { networkId?: unknown }).networkId,
+        explicit: (body as { hostExplicit?: unknown }).hostExplicit, sender: sourceSession, verified: derived.ok && derived.provenance !== "claimed:v1" })
+      : { kind: "pass" as const, notice: undefined };
+    if (networkRow.kind === "refused") return networkRow.response;
+    if (networkRow.kind === "pass" && networkRow.notice) c.set("queueRouteNotice" as never, networkRow.notice as never);
+    if (networkRow.kind === "pass" && networkRow.hostId) body.hostId = networkRow.hostId;
+    if (networkRow.kind === "network") {
+      // What only a local item can carry isn't sent: the network request has its body, summary and id.
+      // A return route isn't one of them: it's not carried, and the answer says so, as a cross-host forward does.
+      const local = (["blockedOn", "wakeAfterSeconds", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "replyTo",
+        "evidenceRef", "targetRepo", "expiresAt", "classificationBinding"] as const).filter((key) => body[key] !== undefined && body[key] !== null);
+      if (local.length > 0) {
+        return c.json({ error: "network_create_options", message: `Work sent through the network carries its body, summary and id only, so ${local.join(", ")} can't go with it. Nothing was sent; leave them out.` }, 400);
+      }
+      // #3269: a retry keeps its identity across a change of delivery mode, so an id already staged here for a pull receiver
+      // isn't also sent through the network, as it isn't also pushed or made a queue row. It's checked again where the
+      // request is recorded: a retry can be staged while the peer lookup waits on the hub. The request records its id without
+      // surrounding spaces, so a stage under that id counts as well as one under the id as given.
+      // An id pushed from here to a host is checked beside the stage, in the push's own note (queue-host-forwards.ts). A push
+      // that host confirmed isn't sent through the network as well: the answer names the row that host holds, and says when
+      // that host isn't registered here any more. A push whose outcome isn't known (no answer, an interrupted one, a server
+      // error, or one still out or cut off by a crash before its outcome was kept) doesn't stop this create: uncertainty
+      // delivers, and the answer says it may be a second delivery (possible_duplicate). So does a confirmed push when this id
+      // is already a network request here, which a retry answers where it stands: refusing it would prevent nothing. A push
+      // that host refused, or one that never left here, left no note. A note that can't be read decides nothing, as one
+      // that can't be written: the log says so.
+      const earlierPush: { advisory: { code: string; message: string } | null } = { advisory: null };
+      const registeredHere = (host: string) => hostRegisteredHere(c, host);
+      const sentAnotherWay = (networkRecorded = false): QueueRepositoryError | null => {
+        // Only a string id is trimmed: any other value meets the request's own id check, as before.
+        const ids = typeof createId === "string" ? [createId, createId.trim()] : createId ? [createId] : [];
+        const staged = ids.find((id) => id && getStagedPull(getRepo(c).db, id));
+        if (staged) {
+          return new QueueRepositoryError("qitem_id_reuse",
+            `qitem ${staged} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: staged });
+        }
+        let pushed: HostForward | null = null;
+        try { pushed = hostForwardOf(getRepo(c).db, createId); } catch (err) {
+          console.warn(`[queue] The push note for ${String(createId)} couldn't be read here, so it decides nothing and this create goes through the network: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (pushed?.deliveredAt && !networkRecorded) {
+          return new QueueRepositoryError("qitem_id_reuse", hostForwardRefusal(pushed, registeredHere),
+            { qitemId: pushed.qitemId, hostId: pushed.host, forwardOutcome: "delivered", ...(pushed.remoteQitemId ? { remoteQitemId: pushed.remoteQitemId } : {}) });
+        }
+        earlierPush.advisory = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, registeredHere) } : null;
+        return null;
+      };
+      let networkRecorded = false;
+      try { networkRecorded = typeof createId === "string" && networkRequestRecordedAs(getRepo(c).db, createId) !== null; } catch { networkRecorded = false; }
+      { const earlier = sentAnotherWay(networkRecorded); if (earlier) return errorResponse(c, earlier); }
+      // The runtime-switch custody check above, made again where the request is recorded: a switch that commits while the hub's
+      // peer lookup waits holds this create as it would have at the start, and nothing is recorded.
+      let custodyHeld: Response | null = null;
+      try {
+        // The connector's own enrollment lists, so a renamed seat is listed again before its request goes out, as a pass would.
+        const installations = (c.get("networkConnector" as never) as { installations?: NetworkRequestDeps["installations"] } | undefined)?.installations;
+        const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c),
+          ...(installations ? { installations } : {}) };
+        const result = await originateNetworkRequest(deps, networkRow.binding, {
+          peer: networkRow.address, requestId: createId ?? newQitemId(), body: body.body, summary: body.summary,
+          caller: { sourceSession, ...recorded },
+          beforeRecord: () => {
+            const earlier = sentAnotherWay();
+            if (earlier) throw earlier;
+            custodyHeld = switchCustody(c, sourceSession);
+            if (custodyHeld) throw new Error("held by a runtime switch");
+          },
+        });
+        const routeWords = body.returnRoute !== undefined ? { returnRouteNotCarried: "A network request carries no return route; the requester reads its answer on the request item." } : {};
+        // A priority, tier, tags or lineage given with it aren't carried either. Nothing is refused for them: the answer
+        // names them in words that hold for any result, and the result's own message says whether the request was sent.
+        // The CLI's default priority (routine) is no choice, and a conversation's key tag goes with its return route,
+        // which the words above name, so neither is listed.
+        const tags = Array.isArray(body.tags) ? body.tags.filter((tag) => typeof tag === "string" && !isConversationKeyTag(tag)) : [];
+        const notCarried = [
+          ...(body.priority !== undefined && body.priority !== null && body.priority !== "routine" ? [`priority ${String(body.priority)}`] : []),
+          ...(body.tier !== undefined && body.tier !== null ? [`tier ${String(body.tier)}`] : []),
+          ...(tags.length > 0 ? [`tags ${tags.join(", ")}`] : []),
+          ...(Array.isArray(body.chainOfRecord) && body.chainOfRecord.length > 0 ? [`chainOfRecord ${body.chainOfRecord.map(String).join(", ")}`] : []),
+        ];
+        const optionWords = notCarried.length > 0
+          ? { optionsNotCarried: `Network requests carry only their body, summary and id, so these options aren't carried: ${notCarried.join("; ")}.` } : {};
+        // A push this may duplicate, read again now, unless the hub refused this request, so nothing went this way. A retry
+        // of a request already recorded here skips the check where requests are recorded, so a push noted or settled while
+        // the hub was asked would otherwise be missed. Only the advisory is rebuilt here: the request already stands, so
+        // nothing here refuses it. A note that can't be read now keeps what the check last read.
+        let latestPush = earlierPush.advisory;
+        try {
+          const pushed = hostForwardOf(getRepo(c).db, createId);
+          latestPush = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, registeredHere) } : null;
+        } catch (err) {
+          console.warn(`[queue] The push note for ${String(createId)} couldn't be read again before answering, so the answer keeps what it read earlier: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const pushAdvisory = latestPush && result.state !== "refused" ? { advisories: [latestPush] } : {};
+        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords,
+          ...pushAdvisory }, 201);
+      } catch (error) {
+        if (custodyHeld) return custodyHeld;
+        if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
+        // The check above, made again where the request was recorded, refused it: the same answer, and nothing was recorded.
+        if (error instanceof QueueRepositoryError && error.code === "qitem_id_reuse") return errorResponse(c, error);
+        throw error;
+      }
+    }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
       if (body.classificationBinding !== undefined)
         return c.json({ error: "invalid_classification_binding", message: "Classifier-bound effects belong to this daemon's local queue." }, 400);
@@ -1447,7 +1894,9 @@ export function queueRoutes(): Hono {
       // the work goes without the route, and the response and the row say so.
       const carried = route ? hostQualifiedRoute(route.address) : null;
       const routeNotCarried = routeNotKept ?? (route && !carried ? routeNotCarriedMessage(route.address) : null);
-      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, ...rest } = body;
+      // The routing envelope (the host, its explicit choice and a network id) is this daemon's, never the receiver's.
+      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, hostExplicit: _explicit, networkId: _network, ...rest }
+        = body as typeof body & { hostExplicit?: unknown; networkId?: unknown };
       const forwardBody: Record<string, unknown> = {
         ...rest,
         // An older receiving daemon may ignore park fields. Suppress its ordinary
@@ -1467,8 +1916,21 @@ export function queueRoutes(): Hono {
       // (or qitem_id_reuse for another host), even if the entry no longer receives by pull, so it's never also pushed.
       // The push path needs no queue repository of its own: without one, nothing can have been staged here.
       const stagingRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+      // The same identity the other way round: an id already sent through the network as a request from here (recorded
+      // without surrounding spaces) isn't also pushed or staged once its location is a host here. The hub holds that
+      // request under an id of its own, so the receiving daemon couldn't tell the two apart. An unreadable record decides
+      // nothing, as before. A push that comes first is noted below, before it's sent, for the network branch's check.
+      let networked: string | null = null;
+      try { networked = typeof createId === "string" && stagingRepo ? networkRequestRecordedAs(stagingRepo.db, createId) : null; } catch { networked = null; }
+      if (networked) {
+        return errorResponse(c, new QueueRepositoryError("qitem_id_reuse",
+          `qitem ${networked} is already recorded here as a network request, so it isn't also sent to host '${body.hostId}'. Nothing was sent.`, { qitemId: networked }));
+      }
+      // The receiver and the forward read the registry the network routing above read, so the host chosen there is the
+      // one written to, even if hosts.yaml is replaced meanwhile.
+      const routed = withOneRegistryRead(c);
       const alreadyStaged = createId && stagingRepo ? getStagedPull(stagingRepo.db, createId) : null;
-      const pullReceiver = pullReceiverFor(c, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(c, body.hostId) ?? `unknown:${body.hostId}` : null);
+      const pullReceiver = pullReceiverFor(routed, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(routed, body.hostId) ?? `unknown:${body.hostId}` : null);
       if (pullReceiver) {
         // A park (blockedOn, wakeAfterSeconds) isn't carried by pull yet: refused before anything is staged, never dropped.
         if (parkRequested) {
@@ -1497,9 +1959,32 @@ export function queueRoutes(): Hono {
           return errorResponse(c, err);
         }
       }
+      // The receiving host keeps the row, and nothing else here records the push, so its id and host are noted first, with no
+      // wait between the note and the network check above, and the note keeps the push's outcome. A retry of this id that the
+      // routing later sends through the network (the host's entry removed, say) meets the note there: refused when the host
+      // answered with its row, whose id the note keeps, and delivered with a possible-duplicate advisory when the outcome
+      // isn't known. A retry to the same host still comes this way, and the receiver answers it as before. Every push of the
+      // id is counted on that host's note until its outcome is kept, so a push the host refused, or one that never left here,
+      // removes that note only when no other push of the id to that host is out or may have arrived; another host's note for
+      // the id stays. A note that can't be written decides nothing, as the network record above: the push goes as it did
+      // before notes, and the log says so.
+      let noted: HostForwardNote | null = null;
+      try { noted = stagingRepo ? noteHostForward(stagingRepo.db, mintedId, body.hostId) : null; } catch (err) {
+        console.warn(`[queue] The push of ${String(mintedId)} to host '${body.hostId}' couldn't be noted here, so a later retry through the network won't find it: ${err instanceof Error ? err.message : String(err)}`);
+      }
       // #3018: relay this daemon's resolved sender (relayedSenderHeaders), so the host that keeps the
       // record writes a relayed actor instead of falling back to a bare body claim.
-      const fwd = await forwardQueueWrite(c, body.hostId, "/api/queue/create", forwardBody, true);
+      const fwd = await forwardQueueWrite(routed, body.hostId, "/api/queue/create", forwardBody, true);
+      if (noted && stagingRepo) {
+        // A connection that was never made sent nothing, so the note keeps it as a push that never left, though its answer
+        // (and a staged push's label for it, queue-pull.md) still reads as unreachable. Any other outcome is the classifier's.
+        const settled: HostForwardSettlement = !fwd.ok && fwd.neverConnected ? { outcome: "refused" } : await forwardedCreateOutcome(fwd);
+        // The push stays counted as out until this settles, so one this can't settle reads as unknown: the push's own answer
+        // still goes back.
+        try { settleHostForward(stagingRepo.db, noted, settled); } catch (err) {
+          console.warn(`[queue] The push of ${noted.qitemId} to host '${noted.host}' was ${settled.outcome}, but that couldn't be noted here; a retry through the network reads it as unknown: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       if (!fwd.ok) return fwd.response;
       const skippedScope = skippedCreateScopeAdvisory(body.tags);
       const payload = fwd.payload;
@@ -1549,11 +2034,20 @@ export function queueRoutes(): Hono {
       }, responseStatus);
     }
 
+    // Forwarding above needs no local queue repository. Pin the caller only for the local write below.
+    const sourceAtEffect = senderAtEffect(c, getRepo(c).db, sourceSession);
+    // A create that starts parked on another host's item reads it first, as a park does. Its refusal is answered below,
+    // only for a row this create would make: a same-id retry gets the stored row back, as with a local blocker.
+    const remoteBlocker = await remoteBlockerParkCheck(c, body.blockedOn);
+    sourceSession = sourceAtEffect();
+    c.set("refusalSource" as never, sourceSession as never);
+    recorded = resolveQueueWriterIdentity(c, { ...identity, session: sourceSession });
+    if (route?.basis === "caller") route = { ...route, address: sourceSession };
     try {
       const fence = classificationRefusal(c, sourceSession, body.classificationBinding);
       if (fence) return fence;
-      // Work a seat gives out as a new row keeps the route of the routed work it holds, so its prompts still reach the
-      // person's conversation (return-route.ts). A route named here, or none at all, is unchanged.
+      // Work given out without a named route inherits only from unambiguous work in progress (return-route.ts).
+      // Delegation after parking the goal must name its recorded route; missing or conflicting routes never block creation.
       const repo = getRepo(c); const db = repo.db;
       // A person's conversation: an address OpenRig issued, or one that named itself as its work's route and is no seat
       // (QueueRepository's own reading, as the stuck sweep uses). Its own address is the person's route.
@@ -1562,11 +2056,31 @@ export function queueRoutes(): Hono {
         const inherited = inheritedReturnRoute(db, sourceSession, body.destinationSession!, isConversation(sourceSession));
         if (inherited) route = { address: inherited, basis: "inherited" };
       }
+      // A proven local create: a client on this machine that named its seat in the sender header, not a forwarded create
+      // (the cross-host tag) or one whose sender names another host. Read here for the fallback, and below for its sender.
+      const relayedBy = c.req.header(RELAY_HEADER)?.trim();
+      const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
+      // A session naming another host than this one (a create through a loopback tunnel, say) isn't this host's own.
+      const namedHost = transportSenderSession(c)?.split("@")[2];
+      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
+      // The order is a named route, then the work the caller holds, then a fallback the caller asks for: `self`
+      // takes its own address when that's an agent's queue address and no person's (a front door's seat, which lists its
+      // items). For a proven local create; or for a sender naming another host, with a known origin, which can't be a seat
+      // of this host's: its fallback goes back to that host, as the same item's pulled copy does. A pushed or forwarded
+      // create with a bare sender could name another team's same-named seat here, so it gets none. Anything else leaves the
+      // create with no route, as before; the fallback never refuses.
+      const senderHost = splitRoute(sourceSession).host;
+      const namesAnotherHost = !!senderHost && senderHost !== getSelfHostId() && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
+      if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && (provenLocal || namesAnotherHost) && isRouteAddress(sourceSession)) {
+        let person = true;
+        try { person = repo.isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
+        if (!person) route = { address: sourceSession, basis: "caller" };
+      }
       // A seat that names its own address (`self`, or itself by name) while it holds a person's conversation's work keeps it,
       // as named: that may be the person's choice. The create says whose route it isn't, so a seat that only wanted the
-      // result back can retire it with its receiver and create a replacement without one, asking for the result by handoff.
+      // result back can retire it with its receiver and create a replacement naming the goal's route, asking for the result by handoff.
       const ownAddressOver = route && route.address === sourceSession && !isConversation(sourceSession)
-        ? inheritedReturnRoute(db, sourceSession, body.destinationSession!, false) : null;
+        ? heldWorkReturnRoute(db, sourceSession, body.destinationSession!, false) : null;
       const personRouteNotTaken = ownAddressOver && isConversation(ownAddressOver) ? ownAddressOver : null;
       let created: boolean | undefined;
       // #3269: the daemon that sent a create with its own id: the one that relayed it, or this host for a proven local create
@@ -1574,11 +2088,6 @@ export function queueRoutes(): Hono {
       // row, so a pull of the same item from the same sender later is matched to it. Anything else is unknown (null): a
       // request marked origin-unknown, whoever relayed it, a forward that reached this machine through a tunnel (it carries
       // the cross-host tag), or a bare body claim.
-      const relayedBy = c.req.header(RELAY_HEADER)?.trim();
-      const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
-      // A session naming another host than this one (a create through a loopback tunnel, say) isn't this host's own.
-      const namedHost = transportSenderSession(c)?.split("@")[2];
-      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
       // A relay that carries origin-unknown provenance without the flag, or claimed provenance (a relay of a relay, where
       // the relay names only the last hop), has no known sender either.
       const carriedProvenance = c.req.header(IDENTITY_PROVENANCE_HEADER)?.trim();
@@ -1690,11 +2199,18 @@ export function queueRoutes(): Hono {
         if (finalId !== createId && route && route.basis === "issued" && requestedRoute === "auto" && route.address === issuedReturnAddress(createId!)) {
           route = { ...route, address: issuedReturnAddress(finalId!) };
         }
+        if (remoteBlocker && "refusal" in remoteBlocker && !(finalId && db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(finalId))) {
+          return remoteBlocker.refusal;
+        }
         const decided = decision;
+        // The blocker's read above was awaited: a runtime switch may have retired this occupant meanwhile.
+        if (parseHostBlockerRef(body.blockedOn)) { const held = switchCustody(c, sourceSession); if (held) return held; }
+        const openRigSent = sentByOpenRig(sourceSession);
         try {
           item = await getRepo(c).create({
           qitemId: finalId,
           sourceSession,
+          admittedSourceSession: identity.session,
           destinationSession: body.destinationSession!, // required by createInputRefusal
           body: body.body!,
           priority: body.priority,
@@ -1714,9 +2230,12 @@ export function queueRoutes(): Hono {
           evidenceRef: body.evidenceRef,
           evidenceRefRoots: evidenceRefRootsFrom(c),
           nudge: (body as { nudge?: boolean }).nudge,
-          wakeWindow: true, // #4490: an agent's own row may share its destination's wake window
+          // A row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
+          ...(openRigSent ? { wakeTrigger: "openrig" as const } : {}),
+          wakeWindow: !openRigSent, // #4490: an agent's own row may share its destination's wake window
           ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
           ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
+          ...(answerConversation ? { answerConversation } : {}),
           ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
         }, createId ? () => {
             // #3269: an id staged on this host for a pull receiver isn't also made a queue row by this route (staging refuses
@@ -1799,7 +2318,8 @@ export function queueRoutes(): Hono {
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
         sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
-        parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
+        parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
+        parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
         personRouteNotTaken && responseItem.returnRoute === sourceSession
@@ -1817,11 +2337,15 @@ export function queueRoutes(): Hono {
         codexConfigAdvisory(c, () => isConversation(responseItem.sourceSession))].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
+      const membership = answerConversation ? answerQuestionMembership(getRepo(c).db, responseItem.qitemId) : undefined;
       return c.json({
         ...responseItem,
         ...(finalId !== createId ? { senderQitemId: createId } : {}),
         ...(lateAnswer ? { lateAnswer } : {}),
+        ...(membership ? { answerConversation: membership } : {}),
         ...(parkRequested ? { parkWarning: parkConfirmed && !parkWarning ? null : parkWarning } : {}),
+        // Only a park on another host's item: its timer or watchdog is the one wake with a deadline while that host can't be read.
+        ...(parkRequested && parseHostBlockerRef(responseItem.blockedOn) ? { backstopArmed: backstopArmed(getRepo(c), responseItem.qitemId) } : {}),
         ...(advisories.length ? { advisories } : {}),
         // Whether this work's creator is the person's conversation, for the receipt's no-wake advice: one OpenRig issued an
         // address, or one it reads as a conversation. A seat that names a route isn't.
@@ -1834,14 +2358,20 @@ export function queueRoutes(): Hono {
   });
 
   // #3269 — queue delivery pulled over SSH (domain/queue-pull.ts; docs/reference/queue-pull.md). The receiving host
-  // reaches a sender only through `rig` run over its own SSH access, so all three routes take a client on this
-  // machine only: another host's daemon, a proxy or an MCP HTTP caller can't list, clear or inject pulled work.
+  // reaches a sender through `rig` run over its own SSH access, so these routes take a client on this machine: another
+  // host's daemon, a proxy or an MCP HTTP caller can't list, clear or inject pulled work.
   const localPullClient = (c: Context): Response | null => fromLocalClient(c) ? null
     : c.json({ error: "pull_local_client_required", message: "Queue pull routes take a client on this machine (the rig CLI, run here or over SSH)." }, 403);
+  // A paired machine also lists and acknowledges its own rows over HTTP: it holds this daemon's operator token (pairing
+  // hands it over), which already reaches the whole API. Without a configured operator token these stay local-only.
+  const pullReceiverClient = (c: Context): Response | null => {
+    const presented = /^Bearer\s+(\S+)\s*$/i.exec(c.req.header("Authorization") ?? "")?.[1];
+    return opts.operatorToken && presented && constantTimeEqual(presented, opts.operatorToken) ? null : localPullClient(c);
+  };
 
   // GET /pull/staged — rows staged on this host for a pull receiver (for=<entry id or hostId>), or all of them.
   app.get("/pull/staged", (c) => {
-    const refused = localPullClient(c);
+    const refused = pullReceiverClient(c);
     if (refused) return refused;
     const token = c.req.query("for")?.trim();
     const stateParam = c.req.query("state") ?? "awaiting-pull";
@@ -1881,7 +2411,7 @@ export function queueRoutes(): Hono {
   // this daemon still reports the sender id the listing did. The path is new with that check, so an OpenRig without it
   // has no route here and clears nothing.
   app.post("/pull/v2/ack", async (c) => {
-    const refused = localPullClient(c);
+    const refused = pullReceiverClient(c);
     if (refused) return refused;
     const raw = await c.req.json<unknown>().catch(() => ({}));
     // A JSON root that isn't an object (null, a list) is invalid input, never read for its fields.
@@ -1954,20 +2484,15 @@ export function queueRoutes(): Hono {
           ...(provenance === "origin-unknown:v1" ? { [ORIGIN_UNKNOWN_HEADER]: "true" } : {}),
         };
         const fwd = await forwardQueueWrite(c, alias, "/api/queue/create", item.payload.create, false, sender);
-        const made = fwd.ok && isObjectRecord(fwd.payload) && typeof fwd.payload.qitemId === "string" ? fwd.payload.qitemId : null;
-        if (made) {
-          ackStagedPulls(db, alias, [{ qitemId: item.qitemId, digest: item.digest, localQitemId: made }]);
-          results.push({ qitemId: item.qitemId, outcome: "delivered", sameIdReconciles, remoteQitemId: made });
+        // A server error is unknown, like an answer that never came; only a definite refusal or a send that never left reads
+        // as refused (forwardedCreateOutcome).
+        const settled = await forwardedCreateOutcome(fwd);
+        if (settled.outcome === "delivered") {
+          ackStagedPulls(db, alias, [{ qitemId: item.qitemId, digest: item.digest, localQitemId: settled.remoteQitemId }]);
+          results.push({ qitemId: item.qitemId, outcome: "delivered", sameIdReconciles, remoteQitemId: settled.remoteQitemId });
           continue;
         }
-        const answer = fwd.ok ? null : await fwd.response.clone().json().catch(() => null) as { failureClass?: string; outcome?: string; detail?: string; error?: string; remoteStatus?: number } | null;
-        // A receiver's server error can come after its create committed (the create route's own work after the write runs
-        // in the same handler), so it's unknown, like an answer that never came. Only a definite refusal (a 4xx: validation,
-        // authentication, conflict) or a send that never left (registry, resolution) reads as refused.
-        const serverError = answer?.failureClass === "remote-error" && typeof answer.remoteStatus === "number" && answer.remoteStatus >= 500;
-        const unknown = fwd.ok || answer?.failureClass === "unreachable" || answer?.outcome === "indeterminate" || serverError;
-        results.push({ qitemId: item.qitemId, outcome: unknown ? "unknown" : "refused", sameIdReconciles,
-          detail: fwd.ok ? "the receiver's answer named no row" : (answer?.detail ?? answer?.error ?? "refused") });
+        results.push({ qitemId: item.qitemId, outcome: settled.outcome, sameIdReconciles, detail: settled.detail });
       }
       if (!page.nextAfter) break;
       after = page.nextAfter;
@@ -1981,7 +2506,17 @@ export function queueRoutes(): Hono {
     if (refused) return refused;
     const raw = await c.req.json<unknown>().catch(() => ({}));
     if (!isObjectRecord(raw)) return c.json({ error: "pull_body_invalid", message: "the request body must be a JSON object" }, 400);
-    const body = raw as { entry?: unknown; senderHostId?: unknown; item?: unknown };
+    const body = raw as { entry?: unknown; senderHostId?: unknown; checkedHostId?: unknown; item?: unknown };
+    // #4345: the pull checked at its start that it reached this home's daemon, and names the home it found. Another
+    // home's daemon, at the address since that check, refuses before anything is written, so the sender keeps the item.
+    // An accept that names no home (an older CLI), or a daemon with no stored identity, is accepted as before, unchecked.
+    const checkedHostId = typeof body.checkedHostId === "string" && body.checkedHostId ? body.checkedHostId : null;
+    const ownHostId = checkedHostId ? (getRepo(c).db.prepare<[], { hostId: string }>(
+      "SELECT host_id AS hostId FROM self_host_identity WHERE singleton = 1").get()?.hostId ?? null) : null;
+    if (checkedHostId && ownHostId && checkedHostId !== ownHostId) {
+      return c.json({ error: "pull_home_changed", message: `this daemon is home '${ownHostId}', not '${checkedHostId}', which the pull checked at its start; `
+        + "another home's daemon took over the address. The item was not accepted and stays staged on the sender." }, 409);
+    }
     const item = body.item as { qitemId?: unknown; digest?: unknown; payload?: unknown } | undefined;
     const payload = item?.payload as StagedPullPayload | undefined;
     if (typeof body.entry !== "string" || !item || typeof item.qitemId !== "string" || typeof item.digest !== "string"
@@ -1994,8 +2529,8 @@ export function queueRoutes(): Hono {
     const reg = registryLoader();
     if (!reg.ok) return c.json({ error: "registry", message: reg.error }, 500);
     const entry = reg.registry.hosts.find((h) => h.id === body.entry);
-    if (!entry || entry.transport !== "ssh" || entry.queue_pull !== true) {
-      return c.json({ error: "pull_entry_not_opted_in", message: `'${body.entry}' is not an ssh entry with queue_pull: true in this host's registry.` }, 400);
+    if (!entry || (entry.transport !== "ssh" && entry.transport !== "http") || entry.queue_pull !== true) {
+      return c.json({ error: "pull_entry_not_opted_in", message: `'${body.entry}' is not an ssh or http entry with queue_pull: true in this host's registry.` }, 400);
     }
     if (pullPayloadDigest(payload) !== item.digest) {
       return c.json({ error: "pull_digest_mismatch", message: `item ${item.qitemId} does not match its digest; it was not accepted.` }, 400);
@@ -2038,6 +2573,7 @@ export function queueRoutes(): Hono {
       evidenceRef: optional<string>("evidenceRef", isString),
       nudge: optional<boolean>("nudge", (v) => typeof v === "boolean"),
       returnRoute: optional<string>("returnRoute", isString),
+      returnRouteFallback: optional<string>("returnRouteFallback", isString),
     };
     // A park isn't carried by pull (staging refuses it); an item staged with one by an earlier build is refused here too,
     // so it never arrives without its blocker or timer.
@@ -2053,6 +2589,16 @@ export function queueRoutes(): Hono {
     // A carried return route names the entry as its source does, and is kept only when it is a queue address.
     const attributedRoute = fields.returnRoute ? attributeToEntry(fields.returnRoute, senderHostId, entry.id) : null;
     const route = attributedRoute && isRouteAddress(attributedRoute) ? attributedRoute : null;
+    // The sender's fallback (`self`, a front door's seat), as a push's receiver applies it: only when the create carries no
+    // route, the sender is an agent's queue address and no person's, and its origin is known (an unknown one's name may be
+    // another seat's here).
+    let fallback: string | null = null;
+    if (!fields.returnRoute && fields.returnRouteFallback === "self" && identityProvenance !== "origin-unknown:v1"
+      && isRouteAddress(sourceSession)) {
+      let person = true;
+      try { person = getRepo(c).isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
+      if (!person) fallback = sourceSession;
+    }
     // The sender names its own ids. A replyTo is kept only as the local row this entry's receipts map it to; one that
     // maps to nothing is dropped (and named in a tag), never read as an unrelated local row with the same id.
     const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, fields.replyTo, senderHostId) : null;
@@ -2071,6 +2617,8 @@ export function queueRoutes(): Hono {
       ...(mismatch ? ["pull-sender-mismatch"] : []),
       ...(fields.replyTo && !replyTo ? [`pull-reply-to-unresolved:${fields.replyTo}`] : []),
     ], attributedRoute && !route ? routeNotCarriedMessage(attributedRoute) : null)!;
+    // The fallback is read above, never stored as a field of the row.
+    const { returnRouteFallback: _fallback, ...createFields } = fields;
     const createBody = { destinationSession: destination, body: text, targetRepo: fields.targetRepo };
     const inputRefusal = createInputRefusal(c, sourceSession, createBody);
     if (inputRefusal) return inputRefusal;
@@ -2083,18 +2631,21 @@ export function queueRoutes(): Hono {
         digest: item.digest,
         ...(fields.replyTo && !replyTo && fields.humanIntent === "update" ? { unresolvedReplyTo: fields.replyTo } : {}),
         create: {
-          ...fields,
+          ...createFields,
           returnRoute: undefined,
           sourceSession,
           destinationSession: destination!,
           body: text!,
           tags,
+          // Pulled as pushed: a row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
+          ...(sentByOpenRig(sourceSession) ? { wakeTrigger: "openrig" as const } : {}),
           replyTo: replyTo ?? undefined,
           chainOfRecord,
           // A path the sender named is origin information: with no root grant here it never reads a file on this host.
           ...(fields.evidenceRef ? { evidenceRefRoots: [] } : {}),
           identityProvenance,
-          ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) } : {}),
+          ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) }
+            : fallback ? { returnRoute: fallback, returnRouteBasis: "caller" as const } : {}),
         },
       });
       // The finding says what happened to this item: delivered, here already, or not delivered (a conflict).
@@ -2120,7 +2671,8 @@ export function queueRoutes(): Hono {
       }
       const match = matches.length > 0
         ? { possibleMatchOf: matches, possibleMatch: { code: "possible_match", message: possibleMatchMessage(item.qitemId, matches, entry.hostId!) } } : {};
-      return c.json({ ...result, ...duplicate, ...match, ...(finding ? { configFinding: finding } : {}) }, result.outcome === "conflict" ? 409 : 200);
+      return c.json({ ...result, ...duplicate, ...match, ...(finding ? { configFinding: finding } : {}),
+        ...(checkedHostId && ownHostId ? { checkedHostMatched: true } : {}) }, result.outcome === "conflict" ? 409 : 200);
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -2242,7 +2794,7 @@ export function queueRoutes(): Hono {
     try {
       const ledger = settings?.resolveOne("retention.erasure_ledger").value;
       const report = await eraseQueue(c.get("db" as never) as Database.Database, {
-        scope, apply: body.apply === true, nowIso: new Date().toISOString(), classifyHost,
+        scope, apply: body.apply === true, nowIso: new Date().toISOString(), classifyHost, eventBus: getEventBus(c),
         ...(typeof ledger === "string" && ledger.length > 0 ? { ledgerPath: ledger } : {}),
       });
       console.log(`[queue-erase] ${identity.session} ${scope.kind} ${report.applied ? "applied" : "dry run"}: `
@@ -2344,19 +2896,53 @@ export function queueRoutes(): Hono {
     // an equal body claim is a no-op.
     const identity = requireSenderIdentity(c, { verb: "queue update", bodyClaim: body.actorSession });
     if (!identity.ok) return identity.response;
-    const actorSession = identity.session;
+    let actorSession = identity.session;
+    const actorAtEffect = senderAtEffect(c, getRepo(c).db, actorSession);
     { const held = switchCustody(c, actorSession); if (held) return held; }
 
     try {
+      const sender = updateSender ? updateSender : c.req.query("senderUnknown") === "1" ? null : undefined;
+      // A park on another host's item reads it here, before the write target below (nothing is awaited after that). A park
+      // that names no blocker keeps the row's own (a claimed row's previous one included): that one is read when it is
+      // another host's, and the write is given exactly the reference that was read.
+      let parkBlockedOn = body.blockedOn;
+      let readRow: { qitemId: string; state: QueueState; blockedOn: string; kept: boolean; transitionId: number } | null = null;
+      if (body.state === "blocked") {
+        const preview = byIdWriteTarget(getRepo(c).db, qitemId, sender);
+        const row = "error" in preview ? null : getRepo(c).getById(preview.qitemId, { waiting: false });
+        const kept = body.blockedOn == null;
+        const ref = kept ? row && getRepo(c).effectiveBlockedOn(row, { state: "blocked" }) : body.blockedOn;
+        if (row && ref && parseHostBlockerRef(ref)) {
+          parkBlockedOn = ref;
+          readRow = { qitemId: row.qitemId, state: row.state, blockedOn: ref, kept, transitionId: getRepo(c).newestTransitionId(row.qitemId) };
+        }
+      }
+      const remoteBlocker = body.state === "blocked" ? await remoteBlockerParkCheck(c, parkBlockedOn) : null;
+      actorSession = actorAtEffect();
       const fence = classificationRefusal(c, actorSession, body.classificationBinding);
       if (fence) return fence;
+      if (remoteBlocker && "refusal" in remoteBlocker) return remoteBlocker.refusal;
       // #3269: where a write from another host that names its sender (or says it has none) goes. Resolved right before the
       // write, with nothing awaited between, so no create can add an item under the id in between.
-      const target = byIdWriteTarget(getRepo(c).db, qitemId,
-        updateSender ? updateSender : c.req.query("senderUnknown") === "1" ? null : undefined);
+      const target = byIdWriteTarget(getRepo(c).db, qitemId, sender);
       if ("error" in target) {
         const { status, ...refusal } = target;
         return c.json(refusal, status);
+      }
+      if (readRow) {
+        // The blocker was read on its host above. A kept one is written only if the row still keeps it, in the state it had;
+        // and when anything newer was recorded on a parked row, a newer park above all, this one is refused: that park
+        // stays, with its timer, whichever blocker this one names.
+        const now = target.qitemId === readRow.qitemId ? getRepo(c).getById(target.qitemId, { waiting: false }) : null;
+        const keptChanged = readRow.kept && (!now || now.state !== readRow.state || getRepo(c).effectiveBlockedOn(now, { state: "blocked" }) !== readRow.blockedOn);
+        if (keptChanged || (now?.state === "blocked" && getRepo(c).newestTransitionId(now.qitemId) !== readRow.transitionId)) {
+          throw new QueueRepositoryError("qitem_state_changed",
+            `qitem ${target.qitemId} changed while its blocker ${readRow.blockedOn} was read on its host; nothing was written`,
+            { expectedState: readRow.state, currentState: now?.state ?? null, rejectedBlocker: readRow.blockedOn });
+        }
+        // The same read left time for a runtime switch to retire this occupant.
+        const held = switchCustody(c, actorSession);
+        if (held) return held;
       }
       const item = getRepo(c).update({
         qitemId: target.qitemId,
@@ -2372,25 +2958,27 @@ export function queueRoutes(): Hono {
         // Only text can be an outcome; any other value is treated as absent.
         resolution: typeof body.resolution === "string" ? body.resolution : undefined,
         // OPR.0.4.4.19 FR-6 — the leg-1 park surface: blockedOn plus the
-        // park-time summary/evidence_ref persist inputs.
-        blockedOn: body.blockedOn,
+        // park-time summary/evidence_ref persist inputs. A kept blocker on another host goes as the one read above.
+        blockedOn: parkBlockedOn,
         wakeWatchdogId: body.wakeWatchdogId,
         wakeAfterSeconds: body.wakeAfterSeconds,
         summary: body.summary,
         evidenceRef: body.evidenceRef,
         evidenceRefRoots: evidenceRefRootsFrom(c),
-        ...resolveQueueWriterIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
+        ...resolveQueueWriterIdentity(c, { ...identity, session: actorSession }), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
-      const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
-        body.state === "blocked" ? blankBlockerAdvisory(item) : null,
+      const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item, remoteBlocker) : null,
+        body.state === "blocked" ? blankBlockerAdvisory(item) : null, body.state === "blocked" ? blockerNoLocalItemAdvisory(getRepo(c), item) : null,
+        remoteBlockerUnknownAdvisory(getRepo(c), item, remoteBlocker),
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),
         codexConfigAdvisory(c, () => getRepo(c).isIssuedConversation(actorSession) || getRepo(c).isSelfRoutedConversation(actorSession)),
         conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution)]
         .filter((advisory) => advisory !== null);
       const lateAnswer = getRepo(c).lateAnswerStatus(item);
       const parkReceipt = body.state === "blocked" && item.state === "blocked"
-        ? { parkTimerRecorded: body.wakeAfterSeconds != null && getRepo(c).getParkWakeStatus(item.qitemId)?.kind === "timer" }
+        ? { parkTimerRecorded: body.wakeAfterSeconds != null && getRepo(c).getParkWakeStatus(item.qitemId)?.kind === "timer",
+          ...(parseHostBlockerRef(item.blockedOn) ? { backstopArmed: backstopArmed(getRepo(c), item.qitemId) } : {}) }
         : {};
       // The id the caller sent, when its item is under another id here (as create and by-sender answer).
       return c.json({ ...item, ...parkReceipt, ...(target.qitemId !== qitemId ? { senderQitemId: qitemId } : {}), ...(lateAnswer ? { lateAnswer } : {}),
@@ -2398,6 +2986,50 @@ export function queueRoutes(): Hono {
     } catch (err) {
       return errorResponse(c, err);
     }
+  });
+
+  // These writes belong only to the authenticated local principal and seat that created the questions.
+  // Conversation names are caller chosen; the repository namespaces them by both principal and seat.
+  app.post("/answer-conversations/:conversationId/:action", async c => {
+    const identity = requireSenderIdentity(c, { verb: "wait for conversation answers" });
+    if (!identity.ok) return identity.response;
+    const { identityPrincipal } = resolveRecordedIdentity(c, identity);
+    if (!identityPrincipal) return c.json({ error: "answer_conversation_refused", message: "An authenticated local caller must own the conversation." }, 403);
+    const body: unknown = await c.req.json().catch(() => null);
+    if (!isObjectRecord(body)) return c.json({ error: "invalid_json" }, 400);
+    try {
+      const conversation = new QueueAnswerConversation(getRepo(c), {
+        id: c.req.param("conversationId"), principal: identityPrincipal, caller: identity.session,
+      });
+      const action = c.req.param("action");
+      if (action !== "read" && action !== "stop") return c.json({ error: "not_found" }, 404);
+      const confirmed = "confirmedAnswerIds" in body ? body.confirmedAnswerIds : [];
+      if (!Array.isArray(confirmed) || !confirmed.every((id): id is string => typeof id === "string")) {
+        return c.json({ error: "invalid_answer_confirmation" }, 400);
+      }
+      const attention = "confirmedAttentionIds" in body ? body.confirmedAttentionIds : [];
+      if (!Array.isArray(attention) || !attention.every((id): id is string => typeof id === "string")) {
+        return c.json({ error: "invalid_answer_confirmation" }, 400);
+      }
+      if (action === "stop") {
+        if ("recipient" in body && body.recipient !== undefined && typeof body.recipient !== "string") {
+          return c.json({ error: "answer_conversation_refused", message: "recipient must be a string when provided." }, 400);
+        }
+        const recipient = "recipient" in body && typeof body.recipient === "string" ? body.recipient : undefined;
+        return c.json({ followUps: conversation.stop({ recipient, confirmedAnswerIds: confirmed, confirmedAttentionIds: attention }) });
+      }
+      const seconds = "waitSeconds" in body ? body.waitSeconds : 0;
+      const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+      const configured = store?.resolveOne(QUEUE_WAIT_MAX_SECONDS_KEY).value;
+      const ceiling = isQueueWaitCeiling(configured) ? configured : DEFAULT_QUEUE_WAIT_MAX_SECONDS;
+      if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 0 || seconds > ceiling) {
+        return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
+      }
+      conversation.confirm(confirmed, attention);
+      const result = await waitForAnswerConversation(conversation, getEventBus(c), seconds, c.req.raw.signal);
+      if (seconds > 0) exemptSlowOpRequest(c);
+      return c.json(result);
+    } catch (error) { return errorResponse(c, error); }
   });
 
   // The MCP adapter writes this independently of the canceled read's signal.
@@ -2415,24 +3047,33 @@ export function queueRoutes(): Hono {
     }
   });
 
-  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }). Add-only: existing tags stay, a tag the
-  // row already has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender,
-  // as for update, and the tags added are recorded on a transition naming it.
+  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }), and correct where it's filed ({ remove: [...] },
+  // project:, mission: and slice: tags only, in the same write). Existing tags stay unless removed, a tag the row already
+  // has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender, as for update,
+  // and the change is recorded on one transition naming it.
   app.post("/:qitemId/tags", async (c) => {
     const qitemId = c.req.param("qitemId");
-    const body = await c.req.json<{ add?: unknown; actorSession?: string }>().catch(() => ({} as never));
+    const body = await c.req.json<{ add?: unknown; remove?: unknown; expectFilingTransitionId?: unknown; actorSession?: string }>().catch(() => ({} as never));
     const identity = requireSenderIdentity(c, { verb: "queue tag", bodyClaim: body.actorSession });
     if (!identity.ok) return identity.response;
     const actorSession = identity.session;
     { const held = switchCustody(c, actorSession); if (held) return held; }
-    const add = body.add;
-    if (!Array.isArray(add) || add.length === 0 || !add.every((tag) => typeof tag === "string" && tag.trim().length > 0)) {
-      return c.json({ error: "tags_required", message: "add takes one or more non-blank tags; nothing was written" }, 400);
+    const list = (v: unknown) => v === undefined ? [] : Array.isArray(v) && v.every((tag) => typeof tag === "string" && tag.trim().length > 0) ? v as string[] : null;
+    const add = list(body.add), remove = list(body.remove);
+    if (!add || !remove || add.length + remove.length === 0) {
+      return c.json({ error: "tags_required", message: "add or remove takes one or more non-blank tags; nothing was written" }, 400);
+    }
+    // The caller's earlier view of the filing (the filingTransitionId it read; null when the row had no correction), as clear-timer
+    // takes its read of the park: checked inside the write, so a correction since, even one back to the same tags, writes nothing.
+    const expected = body.expectFilingTransitionId;
+    if (!(expected === undefined || expected === null || (typeof expected === "number" && Number.isSafeInteger(expected) && expected > 0))) {
+      return c.json({ error: "invalid_expectation", message: "expectFilingTransitionId is the filingTransitionId you read (a positive whole number), or null for a row with no correction yet; nothing was written" }, 400);
     }
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
-      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveQueueWriterIdentity(c, identity) });
-      return c.json({ ...item, added });
+      const { item, added, removed, changed } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add), remove,
+        ...(expected !== undefined ? { expectFilingTransitionId: expected as number | null } : {}), ...resolveQueueWriterIdentity(c, identity) });
+      return c.json({ ...item, added, ...(remove.length ? { removed, changed } : {}), filingTransitionId: getRepo(c).filingTransitionId(item.qitemId) });
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -2500,6 +3141,7 @@ export function queueRoutes(): Hono {
     }>().catch(() => ({} as never));
     // The new item keeps the work's issued address, so a conversation's key is kept only as for a create.
     body.tags = keptConversationKeys(c, body.tags);
+    { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
     // P21 I3: the handoff actor is the transport header, never body.fromSession.
     const identity = requireSenderIdentity(c, { verb: "queue handoff", bodyClaim: body.fromSession });
     if (!identity.ok) return identity.response;
@@ -2535,8 +3177,17 @@ export function queueRoutes(): Hono {
       identityProvenance,
       writerRuntime,
     };
+    let notice: string | undefined;
+    if (typeof body.hostId === "string") {
+      const row = queueNetworkRow(c, { destination: body.toSession, hostId: body.hostId, networkId: (body as { networkId?: unknown }).networkId,
+        explicit: (body as { hostExplicit?: unknown }).hostExplicit, sender: fromSession, verified: identity.provenance !== "claimed:v1" });
+      if (row.kind === "refused") return row.response;
+      if (row.kind === "network") return c.json({ error: "network_handoff_unsupported", message: NETWORK_HANDOFF(row.address) }, 400);
+      notice = row.notice;
+      if (row.hostId) body.hostId = row.hostId;
+    }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
-      return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody);
+      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody), notice);
     }
     // Exact self id: finish a handoff that an earlier self-forward already started.
     if (typeof body.hostId === "string" && body.hostId === getSelfHostId()
@@ -2570,7 +3221,7 @@ export function queueRoutes(): Hono {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -2605,6 +3256,7 @@ export function queueRoutes(): Hono {
       hostId?: string;
     }>().catch(() => ({} as never));
     body.tags = keptConversationKeys(c, body.tags);
+    { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
     // P21 I3: the handoff-and-complete actor is the transport header, never body.fromSession.
     const identity = requireSenderIdentity(c, { verb: "queue handoff-and-complete", bodyClaim: body.fromSession });
     if (!identity.ok) return identity.response;
@@ -2640,8 +3292,17 @@ export function queueRoutes(): Hono {
       identityProvenance,
       writerRuntime,
     };
+    let notice: string | undefined;
+    if (typeof body.hostId === "string") {
+      const row = queueNetworkRow(c, { destination: body.toSession, hostId: body.hostId, networkId: (body as { networkId?: unknown }).networkId,
+        explicit: (body as { hostExplicit?: unknown }).hostExplicit, sender: fromSession, verified: identity.provenance !== "claimed:v1" });
+      if (row.kind === "refused") return row.response;
+      if (row.kind === "network") return c.json({ error: "network_handoff_unsupported", message: NETWORK_HANDOFF(row.address) }, 400);
+      notice = row.notice;
+      if (row.hostId) body.hostId = row.hostId;
+    }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
-      return crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody);
+      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody), notice);
     }
     // Exact self id: finish a handoff that an earlier self-forward already started.
     if (typeof body.hostId === "string" && body.hostId === getSelfHostId()
@@ -2676,7 +3337,7 @@ export function queueRoutes(): Hono {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff-and-complete",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -2689,7 +3350,12 @@ export function queueRoutes(): Hono {
 
   app.post("/:qitemId/relayed-answer", async (c) => {
     const body = await c.req.json<Record<string, unknown> | null>().catch(() => null);
-    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor } = body ?? {};
+    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor, expect } = body ?? {};
+    // Optional: what the caller saw when it read the ask (its summary and its questions). Given, it must be whole.
+    const seen = expect as { summary?: unknown; humanQuestions?: unknown } | undefined;
+    if (expect !== undefined && (typeof expect !== "object" || expect === null || typeof seen?.summary !== "string" || !Array.isArray(seen?.humanQuestions))) {
+      return c.json({ error: "invalid_relayed_answer", message: "expect, when given, names the ask's summary (a string) and its humanQuestions (a list) as you read them." }, 400);
+    }
     if (typeof attributedTo !== "string" || !attributedTo.trim() || typeof text !== "string" || !text.trim()
       || typeof channel !== "string" || !channel.trim() || (questionId !== undefined && typeof questionId !== "string")
       || (optionId !== undefined && typeof optionId !== "string")
@@ -2705,7 +3371,8 @@ export function queueRoutes(): Hono {
       return c.json(getRepo(c).writeRelayedAnswer({ qitemId: c.req.param("qitemId"), actorSession: identity.session,
         identityProvenance,
         writerRuntime: queueWriterRuntime(c, identity.session, identityProvenance),
-        relay: { attributedTo, text, channel, questionId, optionId, answeredAt } }));
+        relay: { attributedTo, text, channel, questionId, optionId, answeredAt },
+        ...(seen ? { expect: { summary: seen.summary as string, humanQuestions: seen.humanQuestions as never } } : {}) }));
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -2784,10 +3451,11 @@ export function queueRoutes(): Hono {
     const repo = getRepo(c);
     const sender = transportSenderSession(c);
     const ownWait = !!sender && repo.isSameSession(sender, seat);
-    if (ownWait) repo.recordInboxCheckIn(sender);
-    const result = await waitForInboxWork(repo, getEventBus(c), seat, since, seconds, c.req.raw.signal);
+    const seatAtEffect = ownWait ? senderAtEffect(c, repo.db, sender) : () => seat;
+    if (ownWait) repo.recordInboxCheckIn(seatAtEffect());
+    const result = await waitForInboxWork(repo, getEventBus(c), seatAtEffect, since, seconds, c.req.raw.signal);
     // Its answer is the seat's latest read, written past the once-a-minute limit so listening counts from it.
-    if (ownWait) repo.recordInboxCheckIn(sender, new Date(), { everyRead: true });
+    if (ownWait) repo.recordInboxCheckIn(seatAtEffect(), new Date(), { everyRead: true });
     return c.json(result);
   });
 
@@ -2951,6 +3619,12 @@ export function queueRoutes(): Hono {
     // OPR.0.7.0.12: labelled work candidates for the refocus packet, only on request, so the
     // default answer is unchanged. In-progress rows are the candidate evidence, so they come
     // from the same unbounded read as the derivation.
+    // The seat's current workflow packets with their step and packet-bound guidance, for the post-compaction refocus.
+    // Only on request (workflow=1), as candidates=1 and held=1 are, so the default answer is unchanged.
+    const workflowField = c.req.query("workflow") === "1"
+      ? { workflowPackets: readSeatWorkflowPackets({ queueRepo: repo, session,
+        runtime: c.get("workflowRuntime" as never) as WorkflowRuntime | undefined }) }
+      : {};
     if (c.req.query("candidates") === "1") {
       const { held, next, heldTruncated, nextTruncated } = readHeldAndNext();
       const workCandidates = deriveWorkCandidates([...inProgress, ...held, ...next], currentWorkRoot, lookups, missionsRoot);
@@ -2959,7 +3633,7 @@ export function queueRoutes(): Hono {
       const selectedMissionsRoot = workProject && "root" in workProject ? projectMissionsRoots.get(workProject.id)?.root : null;
       const projectMissions = workProject && "root" in workProject && selectedMissionsRoot
         ? listProjectMissions(workProject.id, selectedMissionsRoot) : null;
-      return c.json({ ...position, ...derived, ...choiceField, role, workRoots, ...(workProject ? { workProject } : {}),
+      return c.json({ ...position, ...derived, ...choiceField, role, workRoots, ...(workProject ? { workProject } : {}), ...workflowField,
         // heldAndNextTruncated stays for trace scripts that predate the per-list flags.
         workCandidates: { ...workCandidates, ...(projectMissions ? { projectMissions } : {}),
           heldTruncated, nextTruncated, heldAndNextTruncated: heldTruncated || nextTruncated } });
@@ -2976,7 +3650,7 @@ export function queueRoutes(): Hono {
         heldField = { heldAndPendingWork: { missionsRoot, held: scoped.held, next: scoped.next, heldTruncated, nextTruncated } };
       }
     }
-    return c.json({ ...position, ...derived, ...choiceField, ...heldField, role, workRoots, ...(workProject ? { workProject } : {}) });
+    return c.json({ ...position, ...derived, ...choiceField, ...heldField, role, workRoots, ...(workProject ? { workProject } : {}), ...workflowField });
   });
 
   // GET /list — list with filters. MUST precede /:qitemId so the literal path wins.
@@ -3011,6 +3685,9 @@ export function queueRoutes(): Hono {
       listLocalAttention: () => repo.listAttention({ state: ["pending", "in-progress", "blocked"] }) as unknown as AttentionItem[],
       listSubscriptions: () => (store ? store.listFeedHostSubscriptions() : []),
       loadRegistry: registryLoader,
+      // The request's remote fetch, as every other cross-machine read takes it: a machine that dialed in (linked without Tailscale) is
+      // in the registry above at its channel URL, which only this fetch reaches, so with the bare fetch its people's questions never came.
+      fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
     }, c.req.query("host"));
     return c.json(payload);
   });
@@ -3076,6 +3753,8 @@ export function queueRoutes(): Hono {
       return c.json({ error: "updated_since_invalid", message: `updatedSince must be an ISO-8601 time (got "${updatedSinceRaw}")` }, 400);
     }
     const updatedSince = updatedSinceMs === undefined ? undefined : new Date(updatedSinceMs).toISOString();
+    // `party` (repeatable): only items one of these seats sent or is sent, before the limit (a network member's room).
+    const parties = c.req.queries("party")?.filter((party) => party.trim() !== "");
 
     // Trim each name so "pending, in-progress" matches like "pending,in-progress". A blank name
     // stays in the filter (it matches no row), so a filter of only commas or spaces stays explicit.
@@ -3101,6 +3780,7 @@ export function queueRoutes(): Hono {
         handedOffFrom,
         updatedSince,
         sortByUpdated: c.req.query("sort") === "updated",
+        ...(parties?.length ? { parties } : {}),
       }));
       // A seat that lists its own active inbox is checking in; the stuck sweep reads that for hosted members that pick up
       // work by polling. Another actor's read, a read with no sender, a read that can't return pending rows, a read of
@@ -3148,10 +3828,11 @@ export function queueRoutes(): Hono {
     });
     // Defense-in-depth: refine with the JS predicate so the SQL
     // LIKE superset cannot leak a malformed destination through. An ask to a registered person addressed as a seat or
-    // an alias is a member by its classification, as listAttention selected it. The page is cut and marked after the
-    // refinement, so a row it drops never reads as more rows.
+    // an alias is a member by its classification, as listAttention selected it, and so is a team's open question to the
+    // person in their own conversation. The page is cut and marked after the refinement, so a row it drops never reads
+    // as more rows.
     const repo = getRepo(c);
-    const filtered = items.filter((item) => isAttentionItem(item) || repo.isCurrentHumanAsk(item.qitemId));
+    const filtered = items.filter((item) => isAttentionItem(item) || repo.isCurrentHumanAsk(item.qitemId) || repo.isOpenConversationQuestion(item));
     // A full read that the refinement thinned to the limit or fewer can't tell whether accepted rows lie past it, so the
     // page carries no marker rather than claim either way.
     if (pageLimit >= 0 && items.length > pageLimit && filtered.length <= pageLimit) return c.json(filtered);
@@ -3223,6 +3904,14 @@ export function queueRoutes(): Hono {
       ? { kind: "instance" } as const
       : { kind: "rig", rig: rig! } as const;
     return c.json(getRepo(c).listRecentTransitions(scope, limit));
+  });
+
+  // Live's "usual" (src/domain/live-usual.ts): per agent, the median pickup and finish over the last days (no median without enough
+  // history); per team, steps per hour of the day. One bounded read when Live opens; the Studio host caches it. MUST precede /:qitemId.
+  app.get("/usual", (c) => {
+    const raw = Number.parseInt(c.req.query("days") ?? "", 10);
+    const days = Number.isInteger(raw) && raw >= 1 && raw <= 30 ? raw : USUAL_DAYS;
+    return c.json(readUsual(getRepo(c).db, { days }));
   });
 
   // ---- SSE watch over coordination events ----
@@ -3314,7 +4003,13 @@ export function queueRoutes(): Hono {
     // applies), so a caller can tell this daemon's answer from one by a daemon that ignores `side`.
     const applied = side !== undefined ? { sideApplied: sided ? side : null } : {};
     const found = senderLocalItem(db, qitemId, sender, sided ? side === "seat" : undefined);
+    // An item moved here from another id is that create's work, never a create sent under its new id, for either side. One
+    // whose receipt has no kind is from before this host told the two creates apart, and answers as before.
+    const movedItem = () => knownMovedItem(db, qitemId);
     if (sided && side === "seat" && found && !seatItemProven(db, qitemId, sender, found.localQitemId)) {
+      if (found.localQitemId === qitemId && movedItem()) {
+        return c.json({ ...applied, error: "qitem_not_found", rowUnderId: "moved-item", message: `the row under ${qitemId} here is an item that moved here from another id, so it can't be shown to be this create` }, 404);
+      }
       return c.json({ ...applied, error: "qitem_not_found", rowUnderId: "unchecked", message: `the item under ${qitemId} here was recorded before this host told a seat's create from a relayed one, so it can't be shown to be this create` }, 404);
     }
     if (found?.ambiguousWith) {
@@ -3325,10 +4020,11 @@ export function queueRoutes(): Hono {
       // Who holds a row under this id, when it isn't this sender's: another recorded sender's work, or a row whose sender
       // wasn't recorded (it may still be this sender's, made before senders were recorded or when its sender wasn't proven).
       const row = !found && db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(qitemId);
-      // Under this host's own id, a row a side doesn't reach is the other create's (a relay's row for a seat, a seat's row
-      // for a relay), or one recorded before the two were told apart, which a relay's read-back doesn't reach either.
+      // Under this host's own id, a row a side doesn't reach is an item moved there from another id, the other create's (a
+      // relay's row for a seat, a seat's row for a relay), or one recorded before the two were told apart, which a relay's
+      // read-back doesn't reach either.
       const heldBy = !row ? "none" : sided && itemOrigin(db, qitemId)?.senderHostId === sender
-        ? side === "seat" || seatItemProven(db, qitemId, sender, qitemId) ? "other-side" : "unchecked"
+        ? movedItem() ? "moved-item" : side === "seat" || seatItemProven(db, qitemId, sender, qitemId) ? "other-side" : "unchecked"
         : itemOrigin(db, qitemId) ? "another-sender" : rowCameFromAnotherHost(db, qitemId) ? "cross-host-unrecorded" : "sender-unrecorded";
       return c.json({ ...applied, error: "qitem_not_found", message: found
         ? `${sender}'s item ${qitemId} arrived here as ${found.localQitemId}, which is no longer on this host`
@@ -3338,8 +4034,14 @@ export function queueRoutes(): Hono {
   });
 
   app.get("/:qitemId", async (c) => {
-    const qitemId = c.req.param("qitemId");
+    const requestedId = c.req.param("qitemId");
     const repo = getRepo(c);
+    // Read-only convenience: exact local ids retain precedence and all writes still require local ids.
+    const matches = repo.exists(requestedId) ? [] : repo.list({ tag: `network-hub-item:${requestedId}`, limit: -1, compact: true });
+    if (matches.length > 1) return c.json({ error: "network_hub_item_ambiguous", hubQitemId: requestedId,
+      localQitemIds: matches.map(item => item.qitemId),
+      message: "This hub id names more than one local item. Read each by its local id." }, 409);
+    const qitemId = matches[0]?.qitemId ?? requestedId;
     const seconds = Number(c.req.query("waitSeconds") ?? "0");
     const wholeSeconds = Number.isInteger(seconds) && seconds >= 0;
     if (!wholeSeconds || seconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
@@ -3350,7 +4052,7 @@ export function queueRoutes(): Hono {
         return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
       }
     }
-    const { item, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
+    const { item, filingTransitionId, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
     // #3269: a caller that names its sender learns when its own item with this id is another row here. Read after the
     // wait, so the answer says where that item is now.
     const sender = c.req.query("sender")?.trim();
@@ -3371,6 +4073,7 @@ export function queueRoutes(): Hono {
     const transfer = repo.transferFence(qitemId);
     return c.json({
       ...item,
+      ...(qitemId !== requestedId ? { hubQitemId: requestedId } : {}),
       ...(elsewhere ? { advisories: [{ code: "qitem_id_reassigned", message: `This row is other work here. ${sender}'s item ${qitemId} ${where}.` }], senderLocalQitemId: elsewhere } : {}),
       ...(ambiguous ? { advisories: [{ code: "sender_item_ambiguous", message: `${sender} has two items under ${qitemId} here (a local create and a relayed one): ${ambiguous.join(" and ")}. This row may be either; read each by its id.` }], senderLocalQitemIds: ambiguous } : {}),
       ...(transfer ? { transfer } : {}),
@@ -3379,6 +4082,10 @@ export function queueRoutes(): Hono {
       // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
+      // The version of where it's filed (the transition that last changed its project, mission or slice; null for none since it was
+      // created): what `rig queue tag --expect-filing` and rig_queue_tag's expectFilingTransitionId take from this read. Read with the
+      // item itself, so it's the version of these tags.
+      filingTransitionId,
       // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
       ...(item.state === "pending" ? (() => {
         try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }

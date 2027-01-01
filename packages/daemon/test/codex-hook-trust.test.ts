@@ -555,7 +555,7 @@ describe("#17 — a config.toml Codex saved after \"Trust all\"", () => {
   });
 
   // OpenRig's groups are read as TOML, in document context: any key spelling, never text inside a string, and only a
-  // group whose one handler runs OpenRig's relay. (#2035 round 1; the first five are review50-r2's controls.)
+  // group whose one handler runs OpenRig's relay. (the first five are a reviewer's controls.)
   describe("OpenRig's groups are found by what they are, not by their text", () => {
     const OLD = "/old/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs";
     const group = (event: string, relay = OLD, timeout = 5, quoted = false) => {

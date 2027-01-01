@@ -3,7 +3,8 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import { createHash } from "node:crypto";
-import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { execFileSync, spawn } from "node:child_process";
+import { ensureSeatSkillPlugin, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
 import { prepareSeatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import type Database from "better-sqlite3";
@@ -12,7 +13,11 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
-import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
+import { ContextMonitor } from "../src/domain/context-monitor.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { StartupOrchestrator, readPendingStartupContext } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { refreshRigClaudeManagedBlockFile } from "../src/domain/claude-managed-block-source.js";
@@ -27,13 +32,19 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan, ResolveClaudeFragments } from "../src/domain/projection-planner.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import { normalizeStartupBlock } from "../src/domain/startup-validation.js";
+import { resolveStartup } from "../src/domain/startup-resolver.js";
 import { deriveOriented } from "../src/domain/startup-proof.js";
 import { deriveRehydrateSessionIdByNode } from "../src/domain/active-occupant.js";
 import { readFreshOccupantRelations } from "../src/domain/fresh-occupant-relation.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
+import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import type { NativeProcessLister, NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { ProcessTableRow } from "../src/domain/process-table.js";
 
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
+import { TerminalAdapter } from "../src/adapters/terminal-adapter.js";
 import { CLAUDE_BYPASS_CONSENT } from "./fixtures/claude-bypass-consent.js";
 import { expectSameBytes } from "./helpers/same-bytes.js";
 
@@ -67,6 +78,7 @@ describe("SeatLifecycleService.launchFresh", () => {
   let invalidations: Array<Record<string, unknown>>;
   let activitySwaps: Array<{ nodeId: string; generation: string }>;
   let service: SeatLifecycleService;
+  let startupTransport: NonNullable<import("../src/domain/seat-lifecycle-service.js").SeatLifecycleDeps["startupTransport"]>;
   let armed: Array<[string, string]> = [];
   let armWarning: string | null = null;
   let armFails = false;
@@ -156,7 +168,10 @@ describe("SeatLifecycleService.launchFresh", () => {
     readProcesses = async () => [];
     hiddenPids = [];
     runtimeAdapters = { "claude-code": adapter, codex: { ...adapter, runtime: "codex" } };
+    startupTransport = { waitUntilIdle: vi.fn(async () => ({ ok: true, activity: { state: "idle" } })) as any,
+      claudeComposerEmpty: vi.fn(async () => ({ empty: true, detail: "empty" })) };
     service = new SeatLifecycleService({
+      startupTransport,
       db,
       rigRepo,
       sessionRegistry,
@@ -175,6 +190,40 @@ describe("SeatLifecycleService.launchFresh", () => {
   });
 
   afterEach(() => db.close());
+
+  it("a failed rename recovery under the lease leaves fresh-start history and binding untouched", async () => {
+    db.exec(outboxEntriesSchema.sql);
+    db.exec(seatDeliveryGuardSchema.sql);
+    const seat = seedSeat();
+    alive.delete(seat.sessionName);
+    sessionRegistry.updateStatus(seat.session!.id, "detached");
+    const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
+    tmux.deliveryGuard = guard;
+    const recover = vi.spyOn(NodeLauncher.prototype, "finishPendingSeatRename").mockImplementation(nodeId => {
+      expect(guard.ownsLifecycle(nodeId)).toBe(true);
+      throw new Error("conflicting target folder");
+    });
+    const before = { sessions: sessionRegistry.getSessionsForRig(seat.rig.id), binding: sessionRegistry.getBindingForNode(seat.node.id) };
+    const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "replace occupant" });
+    recover.mockRestore();
+    expect(result).toMatchObject({ ok: false, message: expect.stringContaining("conflicting target folder") });
+    expect({ sessions: sessionRegistry.getSessionsForRig(seat.rig.id), binding: sessionRegistry.getBindingForNode(seat.node.id) }).toEqual(before);
+    expect(invalidations).toEqual([]);
+    expect(killed).toEqual([]);
+  });
+
+  const customStartupRoots: string[] = [];
+  afterEach(() => {
+    for (const root of customStartupRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  });
+  function customStartupSource(relative: string) {
+    const ownerRoot = fs.mkdtempSync(path.join(os.tmpdir(), "custom-startup-source-"));
+    customStartupRoots.push(ownerRoot);
+    const absolutePath = path.join(ownerRoot, relative);
+    fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+    fs.writeFileSync(absolutePath, "Custom startup instructions.");
+    return { ownerRoot, absolutePath };
+  }
 
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {
     const seat = seedSeat();
@@ -531,6 +580,20 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(delivery).not.toHaveBeenCalled();
   });
 
+  // #3245: the continuation delivers to the gated launch's running Claude, so it keeps the setting that launch read.
+  it("continues a gated occupant with the launch.claude_sideload its launch read, though the setting changed since", async () => {
+    const seat = seedSeat();
+    adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+    adapter.checkReady = async () => ({ ready: true });
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode");
+    expect((await service.continueStartup(seat.sessionName)).ok).toBe(true);
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ skipHarnessLaunch: true, claudeSideload: false }));
+  });
+
   it("#4547: a continuation keeps the Claude file its conversation was launched with after another launch changed the rig's setting", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "continue-claude-file-"));
     try {
@@ -697,6 +760,460 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(deriveRehydrateSessionIdByNode(history, [seat.node.id], readFreshOccupantRelations(db, seat.rig.id))[seat.node.id]).toBeNull();
   });
 
+  describe("automatic startup after sign-in", () => {
+    let stateDir: string;
+    let monitor: ContextMonitor;
+    let savedClaudeHome: string | undefined;
+    beforeEach(() => {
+      savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
+      stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "startup-signin-"));
+      monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir }), undefined, undefined,
+        { "claude-code": { checkReady: (...args) => adapter.checkReady(...args) } }, undefined, undefined,
+        (seat, expected) => service.continueStartup(seat, { afterSignIn: expected }));
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      monitor.stop();
+      if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    });
+    async function refusedFirstTurn(laterTurn = false, recap = false) {
+      const seat = seedSeat({ clean: true });
+      const actions = normalizeStartupBlock({ actions: [...(laterTurn ? [{ type: "send_text", value: "Earlier accepted instruction", idempotent: true }] : []), { type: "send_text", value: "Read the startup instructions", idempotent: true }] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      if (recap) {
+        process.env.CLAUDE_CONFIG_DIR = path.join(stateDir, "claude");
+        const earlier = sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+        db.prepare("UPDATE sessions SET resume_type='claude_id', resume_token='claude-before', status='exited' WHERE id=?").run(earlier.id);
+        const dir = path.join(process.env.CLAUDE_CONFIG_DIR, "projects", "-project");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "claude-before.jsonl"), [
+          { type: "user", sessionId: "claude-before", message: { role: "user", content: "what broke the build?" } },
+          { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "a missing import in the router" }] } },
+        ].map(line => JSON.stringify(line)).join("\n") + "\n");
+      }
+      let refused = false;
+      let submitted = 0;
+      vi.mocked(tmux.sendKeys).mockImplementation(async (_session, keys) => {
+        if (keys.includes("Enter") && ++submitted === (laterTurn ? 2 : 1)) refused = true;
+        return { ok: true };
+      });
+      adapter.checkReady = async () => refused
+        ? { ready: false, code: "login_required", reason: "Login expired" } : { ready: true };
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, recap, reason: "test fresh start" })).toMatchObject({ ok: false });
+      const session = sessionRegistry.getSessionsForRig(seat.rig.id).at(-1)!;
+      db.prepare("UPDATE sessions SET status='running' WHERE id=?").run(session.id);
+      vi.mocked(tmux.sendText).mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      return { ...seat, session };
+    }
+    const status = (id: string) => (db.prepare("SELECT startup_status FROM sessions WHERE id=?").get(id) as any).startup_status;
+    const error = (id: string) => JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(id) as any).payload).error as string;
+
+    it("delivers the refused first turn once after sign-in, then reaches ready", async () => {
+      const seat = await refusedFirstTurn();
+      const failed = JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any).payload);
+      const binding = sessionRegistry.getBindingForNode(seat.node.id)!;
+      expect(failed.signinContinuation, JSON.stringify(failed)).toEqual({ generationUuid: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        bindingId: binding.id, tmuxSession: binding.tmuxSession, tmuxPane: binding.tmuxPane });
+      await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).toContain("Read the startup instructions");
+      await monitor.pollOnce();
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(startupTransport.claudeComposerEmpty).toHaveBeenCalledWith(seat.sessionName);
+    });
+
+    it("leaves a later refused turn for manual continuation rather than replaying accepted instructions", async () => {
+      const seat = await refusedFirstTurn(true);
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("rig seat continue");
+    });
+
+    it.each(["busy", "draft", "pane", "generation", "legacy", "restore", "one-shot", "not login"])("does not replay with %s; keeps an actionable owed state", async kind => {
+      const seat = await refusedFirstTurn();
+      if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+      if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "typed input" });
+      if (kind === "pane") { livePanes.set(seat.sessionName, "%other"); sessionRegistry.updateBinding(seat.node.id, { tmuxPane: "%other" }); }
+      if (["generation", "legacy", "restore", "one-shot", "not login"].includes(kind)) {
+        const row = db.prepare("SELECT seq,payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any;
+        const event = JSON.parse(row.payload);
+        if (kind === "generation") event.signinContinuation = { ...event.signinContinuation, generationUuid: "old-generation" };
+        if (kind === "legacy" || kind === "not login") delete event.signinContinuation;
+        if (kind === "not login") event.readinessCode = "hook_trust_gate";
+        if (kind === "restore" || kind === "one-shot") { delete event.freshContextPending; delete event.signinContinuation; event.notContinuable = kind; }
+        db.prepare("UPDATE events SET payload=? WHERE seq=?").run(JSON.stringify(event), row.seq);
+      }
+      const originalError = error(seat.node.id);
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      if (kind === "legacy" || kind === "not login") {
+        expect(error(seat.node.id)).toBe(originalError);
+        expect(startupTransport.claudeComposerEmpty).not.toHaveBeenCalled();
+      } else if (kind !== "restore" && kind !== "one-shot") {
+        expect(error(seat.node.id)).toContain("startup context is still owed");
+        expect(error(seat.node.id)).toContain("rig seat continue");
+      }
+      if (kind === "busy" || kind === "draft") {
+        vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+        await monitor.pollOnce();
+        expect(status(seat.session.id)).toBe("ready");
+        expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it.each(["draft", "busy", "unknown"])("rechecks a late %s at the paste boundary and delivers once after it clears", async kind => {
+      const seat = await refusedFirstTurn();
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's unfinished instruction" });
+        if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+        if (kind === "unknown") vi.mocked(startupTransport.claudeComposerEmpty).mockRejectedValue(new Error("capture unavailable"));
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("startup context is still owed");
+      expect(error(seat.node.id)).toContain("rig seat continue");
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      expect(status(seat.session.id)).toBe("ready");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it("r4 remembers a clear across a replacement failure when both cancellation reads were unavailable", async () => {
+      const seat = await refusedFirstTurn();
+      const activity = new AgentActivityStore({ db, eventBus });
+      expect(activity.recordHookEvent({ sessionName: seat.sessionName, runtime: "claude-code", hookEvent: "PermissionRequest",
+        generation: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        occurredAt: new Date(Date.now() - 120_000).toISOString() }).ok).toBe(true);
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activity });
+      const prepare = db.prepare.bind(db);
+      let unavailable = false, failedReads = 0;
+      const fault = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (unavailable) { failedReads++; throw new Error("fixture cancellation read unavailable"); }
+            return get(...args);
+          });
+        }
+        return statement;
+      }) as any);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text); return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        expect(await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" })).toMatchObject({ ok: true });
+        unavailable = true;
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(failedReads).toBe(2);
+      expect(pasted).toEqual([]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      fault.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+    });
+
+    it.each(["readiness", "projection automatic", "projection manual"])("r4 keeps unsent startup and recap after %s fails before input", async kind => {
+      const seat = await refusedFirstTurn(false, true);
+      const original = readPendingStartupContext(db, seat.node.id, seat.session.id)!;
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text); return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        if (kind.startsWith("projection")) throw new Error("fixture: required projection file temporarily unreadable");
+        const result = await project(...args);
+        adapter.checkReady = async () => ({ ready: false, code: "login_required", reason: "Login expired again" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(readPendingStartupContext(db, seat.node.id, seat.session.id)).toMatchObject({
+        mode: "fresh", signinContinuation: original.signinContinuation,
+        predecessorRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" },
+      });
+      adapter.project = project;
+      adapter.checkReady = async () => ({ ready: true });
+      if (kind === "projection manual") expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      else await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(pasted).toHaveLength(2);
+      expect(pasted[0]).toBe("Read the startup instructions");
+      expect(pasted[1]).toContain("assistant: a missing import in the router");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(2);
+    });
+
+    it.each(["paste", "failure writer"])("r3 a cancellation-read error at the %s delivers or remains recoverable", async when => {
+      const seat = await refusedFirstTurn();
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const prepare = db.prepare.bind(db);
+      let reads = 0;
+      const fault = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (++reads === (when === "paste" ? 3 : 4)) throw new Error("fixture cancellation read unavailable");
+            return get(...args);
+          });
+        }
+        return statement;
+      }) as any);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (when === "failure writer") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe(when === "paste" ? "ready" : "attention_required");
+      expect(warning.mock.calls.flat().join(" ")).toContain("Could not read startup cancellation");
+      expect(pasted).toEqual(when === "paste" ? ["Read the startup instructions"] : []);
+      fault.mockRestore();
+      warning.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("ready");
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it("r3 a throwing cancellation callback cannot bypass the startup failure writer", async () => {
+      const seat = await refusedFirstTurn();
+      const startNode = StartupOrchestrator.prototype.startNode;
+      const fault = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockImplementation(function (input) {
+        if (input.automaticContinuation) input.automaticContinuation.cancelled = () => { throw new Error("fixture callback read unavailable"); };
+        return startNode.call(this, input);
+      });
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("Could not read startup cancellation");
+      expect(pasted).toEqual([]);
+      fault.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("ready");
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it.each(["projection", "last observation", "confirmed then unreadable"])("r2 an attention clear during %s cancels this paste and later polls", async when => {
+      const seat = await refusedFirstTurn();
+      const activity = new AgentActivityStore({ db, eventBus });
+      expect(activity.recordHookEvent({ sessionName: seat.sessionName, runtime: "claude-code", hookEvent: "PermissionRequest",
+        generation: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        occurredAt: new Date(Date.now() - 120_000).toISOString() }).ok).toBe(true);
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activity });
+      const clear = async () => {
+        expect(status(seat.session.id)).toBe("pending");
+        expect(await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" }))
+          .toMatchObject({ ok: true, clearedClasses: ["needs_input_hook"] });
+      };
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (when !== "last observation") await clear();
+        return result;
+      };
+      let observations = 0;
+      vi.mocked(startupTransport.waitUntilIdle).mockImplementation(async () => {
+        // The admission check has two observations; the last paste-boundary observation is the fourth.
+        if (++observations === 4 && when === "last observation") await clear();
+        return { ok: true, activity: { state: "idle" } } as any;
+      });
+      let confirmed = false;
+      const prepare = db.prepare.bind(db);
+      const cancellationRead = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (when === "confirmed then unreadable" && sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (confirmed) throw new Error("fixture later cancellation read unavailable");
+            const result = get(...args);
+            confirmed ||= !!result;
+            return result;
+          });
+        }
+        return statement;
+      }) as any);
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).not.toContain("retry this startup automatically");
+      expect(error(seat.node.id)).not.toContain("startup context is still owed");
+      expect(error(seat.node.id)).toContain("If you already supplied the context by hand");
+      expect(error(seat.node.id)).toContain("no further context needs to be sent");
+      expect(error(seat.node.id).split("\n").filter(line => line.startsWith("rig seat "))).toEqual([
+        "rig seat clear-attention '" + seat.sessionName + "' --reason \"startup context supplied by hand\"",
+        "rig seat continue '" + seat.sessionName + "'",
+      ]);
+      cancellationRead.mockRestore();
+      adapter.project = project;
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
+    it.each(["draft", "busy", "unknown"])("r2 retains an unsent predecessor recap across a first-paste %s deferral", async kind => {
+      const seat = await refusedFirstTurn(false, true);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "unfinished instruction" });
+        if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+        if (kind === "unknown") vi.mocked(startupTransport.claudeComposerEmpty).mockRejectedValue(new Error("capture unavailable"));
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      const failed = JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any).payload);
+      expect(failed.heldRecap).toEqual({ nativeId: "claude-before", runtime: "claude-code", why: "requested" });
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+      await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(pasted).toHaveLength(2);
+      expect(pasted[0]).toBe("Read the startup instructions");
+      expect(pasted[1]).toContain("assistant: a missing import in the router");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(2);
+    });
+
+    it("a draft before a later paste does not make accepted startup input replayable", async () => {
+      const seat = await refusedFirstTurn();
+      const actions = normalizeStartupBlock({ actions: [
+        { type: "send_text", value: "First", idempotent: true },
+        { type: "send_text", value: "Second", idempotent: true },
+      ] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      vi.mocked(tmux.sendKeys).mockImplementation(async () => {
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "new draft after the first instruction" });
+        return { ok: true };
+      });
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["First"]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("already sent");
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["First"]);
+    });
+
+    it.each(["clear", "successor", "pane"])("rechecks %s after observing the input box", async change => {
+      const seat = await refusedFirstTurn();
+      vi.mocked(startupTransport.claudeComposerEmpty).mockImplementation(async () => {
+        if (change === "clear") sessionRegistry.updateStartupStatus(seat.session.id, "ready");
+        if (change === "successor") sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+        if (change === "pane") sessionRegistry.updateBinding(seat.node.id, { tmuxPane: "%new" });
+        return { empty: true, detail: "empty" };
+      });
+      await monitor.pollOnce();
+      expect(startupTransport.claudeComposerEmpty).toHaveBeenCalled();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      if (change === "clear") expect(status(seat.session.id)).toBe("ready");
+    });
+
+    it("an operator who resent context can stop automatic retry with clear-attention", async () => {
+      const seat = await refusedFirstTurn();
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: new AgentActivityStore({ db, eventBus }) });
+      const result = await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" });
+      expect(result).toMatchObject({ ok: true });
+      expect(result.detail).toContain("Automatic startup retry is stopped");
+      expect(result.detail).toMatch(/\nrig seat continue 'dev-impl@fresh-rig'$/);
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("ready");
+      // A later attention reading must not turn that explicit acknowledgement back into an automatic resend.
+      sessionRegistry.updateStartupStatus(seat.session.id, "attention_required");
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+    });
+  });
+
   function seedSeat(opts?: { clean?: boolean; adopted?: boolean; model?: string; cwd?: string; withContext?: boolean; runtime?: "claude-code" | "codex" | "terminal" }) {
     const runtime = opts?.runtime ?? "claude-code";
     const rig = rigRepo.createRig("fresh-rig");
@@ -755,6 +1272,386 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     } finally {
       fs.rmSync(src, { recursive: true, force: true });
     }
+  });
+
+  describe("required startup files before replacement", () => {
+    const roots: string[] = [];
+    afterEach(() => {
+      for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    function startupSeat() {
+      const seat = seedSeat();
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-startup-files-"));
+      roots.push(root);
+      const block = (name: string) => normalizeStartupBlock({ files: [{ path: `${name}.md`, delivery_hint: "guidance_merge", required: true }] });
+      const effective = resolveStartup({ specStartup: block("agent"), rigStartup: block("rig"),
+        podStartup: block("pod"), memberStartup: block("member"), rigCultureFile: "culture.md" });
+      const files = effective.files.map(file => ({ ...file, absolutePath: path.join(root, file.path), ownerRoot: root }));
+      for (const file of files) fs.writeFileSync(file.absolutePath, "PRIVATE_STARTUP_CONTENT");
+      const save = () => db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?")
+        .run(JSON.stringify(files), seat.node.id);
+      save();
+      return { ...seat, files, save };
+    }
+
+    it.each(["agent", "rig", "pod", "member", "culture"])("names a missing required %s file and preserves the running occupant", async layer => {
+      const seat = startupSeat();
+      fs.rmSync(seat.files.find(file => file.path === `${layer}.md`)!.absolutePath);
+      const before = db.serialize();
+      const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+      expect(plan).toMatchObject({ ok: true, complete: true, launchable: false, wouldStop: false,
+        blockers: expect.arrayContaining([{ code: "startup_file_missing", message: expect.stringContaining(`${layer}.md`) }]) });
+      expect(JSON.stringify(plan)).not.toContain("PRIVATE_STARTUP_CONTENT");
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: false, code: "startup_file_missing",
+          message: expect.stringMatching(/restore the file.*start the team from its current spec/i) });
+      expectSameBytes(db.serialize(), before);
+      expect(killed).toEqual([]);
+      expect(livePanes.get(seat.sessionName)).toBe("%old");
+      expect(launchBinding).toBeNull();
+    });
+
+    it.skipIf(process.platform === "win32").each(["device", "FIFO"])("warns and proceeds with a required %s", async kind => {
+      const seat = startupSeat();
+      fs.unlinkSync(seat.files[0]!.absolutePath);
+      if (kind === "device") fs.symlinkSync("/dev/null", seat.files[0]!.absolutePath);
+      else execFileSync("mkfifo", [seat.files[0]!.absolutePath]);
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: false, launchable: true, wouldStop: true,
+          warnings: expect.arrayContaining([expect.stringContaining("agent.md")]), startup: {
+          fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]),
+        } });
+      expectSameBytes(db.serialize(), before);
+      // The delivery adapter is a fixture: this checks admission, not a FIFO read with no writer.
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: true, warnings: expect.arrayContaining([expect.stringContaining("agent.md")]) });
+      expect(killed).toEqual([seat.sessionName]);
+      expect(livePanes.get(seat.sessionName)).toBe("%fresh");
+    });
+
+    it.skipIf(process.platform === "win32").each(["control", "preview", "replacement"])(
+      "preserves a finite pipe's contents for delivery after %s", async action => {
+        const seat = startupSeat();
+        const file = seat.files[0]!.absolutePath;
+        const ready = `${file}.writer-ready`;
+        const done = `${file}.writer-done`;
+        fs.unlinkSync(file);
+        execFileSync("mkfifo", [file]);
+        const writer = spawn(process.execPath, ["-e", `
+          const fs = require("node:fs");
+          fs.writeFileSync(process.argv[2], "ready");
+          fs.writeFileSync(process.argv[1], "PIPE_CONTENT");
+          fs.writeFileSync(process.argv[3], "done");
+        `, file, ready, done], { stdio: "ignore" });
+        const closed = new Promise<number | null>(resolve => writer.once("close", resolve));
+        let writerError: Error | undefined;
+        writer.on("error", error => { writerError = error; });
+        const open = fs.openSync;
+        const spy = vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+          const fd = open(...args);
+          if (args[0] === file) {
+            // Hold a preflight reader open until the real writer finishes. This makes the destructive
+            // open/close interleaving deterministic; after repair, preflight never opens the pipe.
+            const until = Date.now() + 3000;
+            while (!fs.existsSync(done) && Date.now() < until) {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+            }
+            if (!fs.existsSync(done)) {
+              fs.closeSync(fd);
+              throw new Error("The finite writer did not finish while the preflight descriptor was open");
+            }
+          }
+          return fd;
+        });
+        const read = () => execFileSync(process.execPath,
+          ["-e", 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', file],
+          { encoding: "utf8", timeout: 3000 });
+        try {
+          await vi.waitFor(() => expect(fs.existsSync(ready)).toBe(true), { timeout: 3000 });
+          if (action === "preview") {
+            expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+              .toMatchObject({ complete: false, launchable: true, wouldStop: true });
+          }
+          if (action === "replacement") {
+            let delivered: string | undefined;
+            adapter.deliverStartup = async files => {
+              if (files.some(source => source.absolutePath === file)) delivered = read();
+              return { delivered: files.length, failed: [] };
+            };
+            expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+              .toMatchObject({ ok: true });
+            expect(delivered).toBe("PIPE_CONTENT");
+          } else expect(read()).toBe("PIPE_CONTENT");
+          expect(await closed).toBe(0);
+          expect(writerError).toBeUndefined();
+        } finally {
+          spy.mockRestore();
+          writer.kill("SIGKILL");
+          await closed;
+        }
+      });
+
+    it.each(["directory", "non-directory parent"])("blocks a required file that is a %s", async kind => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      if (kind === "directory") {
+        fs.unlinkSync(file.absolutePath);
+        fs.mkdirSync(file.absolutePath);
+      } else {
+        file.absolutePath = path.join(file.absolutePath, "child.md");
+        seat.save();
+      }
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: false, wouldStop: false });
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: false, code: "startup_file_missing" });
+      expectSameBytes(db.serialize(), before);
+      expect(killed).toEqual([]);
+      expect(livePanes.get(seat.sessionName)).toBe("%old");
+    });
+
+    it("blocks a required file that is a mode-000 directory without opening it", async () => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      fs.unlinkSync(file.absolutePath);
+      fs.mkdirSync(file.absolutePath);
+      fs.chmodSync(file.absolutePath, 0o000);
+      const openSpy = vi.spyOn(fs, "openSync");
+      try {
+        const before = db.serialize();
+        expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+          .toMatchObject({ launchable: false, wouldStop: false,
+            startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "missing" }]) } });
+        expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+          .toMatchObject({ ok: false, code: "startup_file_missing" });
+        expect(openSpy.mock.calls.some(call => call[0] === file.absolutePath)).toBe(false);
+        expectSameBytes(db.serialize(), before);
+        expect(killed).toEqual([]);
+        expect(livePanes.get(seat.sessionName)).toBe("%old");
+      } finally {
+        openSpy.mockRestore();
+        fs.chmodSync(file.absolutePath, 0o700);
+      }
+    });
+
+    it("warns and proceeds with an unreadable required file, without exposing its read error", async () => {
+      const seat = startupSeat();
+      const unreadable = seat.files[0]!;
+      const open = fs.openSync;
+      const spy = vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+        if (args[0] === unreadable.absolutePath) throw Object.assign(new Error("PRIVATE_READ_ERROR"), { code: "EACCES" });
+        return open(...args);
+      });
+      try {
+        const before = db.serialize();
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ ok: true, complete: false, launchable: true, wouldStop: true,
+          warnings: expect.arrayContaining([expect.stringContaining("agent.md")]),
+          startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]) } });
+        expect(JSON.stringify(plan)).not.toContain("PRIVATE_READ_ERROR");
+        expectSameBytes(db.serialize(), before);
+        const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" });
+        expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining([expect.stringContaining("agent.md")]) });
+        expect(JSON.stringify(result)).not.toContain("PRIVATE_READ_ERROR");
+        expect(killed).toEqual([seat.sessionName]);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps the file check result when closing its descriptor fails", async () => {
+      const seat = startupSeat();
+      const close = fs.closeSync;
+      const spy = vi.spyOn(fs, "closeSync").mockImplementationOnce(fd => {
+        close(fd);
+        throw new Error("PRIVATE_CLOSE_ERROR");
+      });
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ launchable: true, complete: true });
+        expect(JSON.stringify(plan)).not.toContain("PRIVATE_CLOSE_ERROR");
+      } finally { spy.mockRestore(); }
+    });
+
+    it.each(["optional", "restore-only"])("keeps a missing %s file from blocking fresh delivery", async mode => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      if (mode === "optional") file.required = false;
+      else file.appliesOn = ["restore"];
+      fs.rmSync(file.absolutePath);
+      seat.save();
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: true, launchable: true, wouldStop: true });
+      expectSameBytes(db.serialize(), before);
+      expect(launchBinding).toBeNull();
+      const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" });
+      expect(result.ok).toBe(true);
+      expect(killed).toEqual([seat.sessionName]);
+      expect(livePanes.get(seat.sessionName)).toBe("%fresh");
+    });
+
+    it.each(["guidance_merge", "skill_install", "send_text", "auto"] as const)("checks required %s delivery again after a successful preview", async deliveryHint => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      file.deliveryHint = deliveryHint;
+      seat.save();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true })).toMatchObject({ launchable: true });
+      fs.rmSync(file.absolutePath);
+      const before = db.serialize();
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace after preview" }))
+        .toMatchObject({ ok: false, code: "startup_file_missing" });
+      expectSameBytes(db.serialize(), before);
+      expect(killed).toEqual([]);
+      expect(launchBinding).toBeNull();
+    });
+
+    it("does not make the best-effort skills bootstrap line a required launch input", async () => {
+      const seat = startupSeat();
+      seat.files[0]!.path = SEAT_SKILLS_BOOTSTRAP_BLOCK_ID;
+      fs.rmSync(seat.files[0]!.absolutePath);
+      seat.save();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: true, complete: true });
+    });
+
+    it("checks a community harness's initial text but not the filesystem startup files it doesn't deliver", async () => {
+      const seat = startupSeat();
+      const presets = path.dirname(seat.files[0]!.absolutePath);
+      fs.writeFileSync(path.join(presets, "agy.yaml"), "format: 1\nname: agy\ncommand: agy\nmaintainer: example\nfirst_input: true\n");
+      for (const file of seat.files) fs.rmSync(file.absolutePath);
+      db.prepare("UPDATE nodes SET runtime='agy' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='agy' WHERE node_id=?").run(seat.node.id);
+      runtimeAdapters["agy"] = new CommunityHarnessRuntimeAdapter("agy", { presetsDir: () => presets, tmux: {
+        hasSession: async () => true, getPaneCommand: async () => "agy", sendShellCommand: async () => ({ ok: true }),
+      } });
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: true, complete: true });
+      seat.files[0]!.deliveryHint = "send_text";
+      seat.save();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: false, blockers: expect.arrayContaining([{ code: "startup_file_missing", message: expect.stringContaining("agent.md") }]) });
+    });
+
+    it.each(["", "first_input: false\n"])("allows missing startup files when a community preset takes no first input (%s)", async declaration => {
+      const seat = startupSeat();
+      const presets = path.dirname(seat.files[0]!.absolutePath);
+      fs.writeFileSync(path.join(presets, "agy.yaml"), `format: 1\nname: agy\ncommand: agy\nmaintainer: example\n${declaration}`);
+      db.prepare("UPDATE nodes SET runtime='agy' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='agy' WHERE node_id=?").run(seat.node.id);
+      seat.files[0]!.deliveryHint = "send_text";
+      seat.save();
+      for (const file of seat.files) fs.rmSync(file.absolutePath);
+      runtimeAdapters["agy"] = new CommunityHarnessRuntimeAdapter("agy", { presetsDir: () => presets, tmux: {
+        hasSession: async () => true, getPaneCommand: async () => "agy", sendShellCommand: async () => ({ ok: true }),
+      } });
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: true, launchable: true, startup: { fileChecks: [] } });
+      expectSameBytes(db.serialize(), before);
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: true });
+      expect(killed).toEqual([seat.sessionName]);
+    });
+
+    it("allows missing startup files that the terminal adapter ignores", async () => {
+      const seat = startupSeat();
+      db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='terminal' WHERE node_id=?").run(seat.node.id);
+      runtimeAdapters["terminal"] = new TerminalAdapter();
+      for (const file of seat.files) fs.rmSync(file.absolutePath);
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: true, launchable: true, startup: { fileChecks: [] } });
+      expectSameBytes(db.serialize(), before);
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: true });
+      expect(killed).toEqual([seat.sessionName]);
+    });
+
+    it.each([64, 7])("bounds startup-file probe reads with %i-byte reads without losing auto-hint classification or post-open read errors", async readChunk => {
+      const seat = startupSeat();
+      const target = seat.files[0]!;
+      fs.writeFileSync(target.absolutePath, "x".repeat(65_536));
+      const open = fs.openSync;
+      const read = fs.readSync;
+      const targetFds = new Set<number>();
+      const targetReads: Array<{ end: number; returned: number }> = [];
+      const openSpy = vi.spyOn(fs, "openSync").mockImplementation((...args) => {
+        const fd = open(...args);
+        // A later open can reuse the descriptor for an unrelated input.
+        if (args[0] === target.absolutePath) targetFds.add(fd);
+        else targetFds.delete(fd);
+        return fd;
+      });
+      const readFileSpy = vi.spyOn(fs, "readFileSync");
+      const readSyncSpy = vi.spyOn(fs, "readSync").mockImplementation((...args: unknown[]) => {
+        const [fd, , , length, position] = args;
+        const targetRead = typeof fd === "number" && targetFds.has(fd);
+        if (targetRead) {
+          if (typeof length !== "number" || typeof position !== "number") throw new Error("Probe must name its read range");
+          args[3] = Math.min(length, readChunk);
+        }
+        const returned: unknown = Reflect.apply(read, fs, args);
+        if (typeof returned !== "number") throw new Error("Expected a read byte count");
+        if (targetRead && typeof length === "number" && typeof position === "number") {
+          targetReads.push({ end: position + length, returned });
+        }
+        return returned;
+      });
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ launchable: true, complete: true,
+          startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "readable" }]) } });
+        expect(readFileSpy.mock.calls.some((call) => call[0] === target.absolutePath || typeof call[0] === "number")).toBe(false);
+        expect(targetReads.length).toBeGreaterThan(0);
+        for (const call of targetReads) expect(call.end).toBeLessThanOrEqual(64);
+        expect(targetReads.reduce((total, call) => total + call.returned, 0)).toBe(64);
+        if (readChunk < 64) expect(targetReads.length).toBeGreaterThan(1);
+      } finally {
+        openSpy.mockRestore();
+        readFileSpy.mockRestore();
+        readSyncSpy.mockRestore();
+      }
+
+      // Post-open read failure (EIO) still classifies as unknown (advisory) without leaking the underlying error.
+      const readSyncErr = vi.spyOn(fs, "readSync").mockImplementationOnce(() => {
+        throw Object.assign(new Error("PRIVATE_EIO_DETAIL"), { code: "EIO" });
+      });
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ ok: true, complete: false, launchable: true, wouldStop: true,
+          startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]) } });
+        expect(JSON.stringify(plan)).not.toContain("PRIVATE_EIO_DETAIL");
+      } finally {
+        readSyncErr.mockRestore();
+      }
+
+      // Community-harness `auto` file starting with `# SKILL` is still skipped as skill_install via bounded prefix.
+      const presets = path.dirname(target.absolutePath);
+      fs.writeFileSync(path.join(presets, "agy.yaml"), "format: 1\nname: agy\ncommand: agy\nmaintainer: example\nfirst_input: true\n");
+      const skillPath = path.join(presets, "skill-auto.txt");
+      fs.writeFileSync(skillPath, `# SKILL\n${"y".repeat(65_536)}`);
+      seat.files[0] = { ...seat.files[0]!, path: "skill-auto.txt", absolutePath: skillPath, required: true, appliesOn: ["fresh_start"], deliveryHint: "auto" };
+      seat.files.splice(1);
+      seat.save();
+      db.prepare("UPDATE nodes SET runtime='agy' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='agy' WHERE node_id=?").run(seat.node.id);
+      runtimeAdapters["agy"] = new CommunityHarnessRuntimeAdapter("agy", { presetsDir: () => presets, tmux: {
+        hasSession: async () => true, getPaneCommand: async () => "agy", sendShellCommand: async () => ({ ok: true }),
+      } });
+      const commReadFileSpy = vi.spyOn(fs, "readFileSync");
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ launchable: true, complete: true, startup: { fileChecks: [] } });
+        // Only the small preset YAML may be read via readFileSync, never the 64 KiB startup file.
+        expect(commReadFileSpy.mock.calls.some((call) => call[0] === skillPath || typeof call[0] === "number")).toBe(false);
+      } finally {
+        commReadFileSpy.mockRestore();
+      }
+    });
+
   });
 
   it.each([false, true])("previews fresh launch without changing target, siblings or startup state (live=%s)", async live => {
@@ -2114,13 +3011,14 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
   // a custom rig file with the same basename is delivered exactly as stored.
   it("#261 delivers stored built-ins from the running install and leaves custom files untouched", async () => {
     const seat = seedSeat({ clean: true });
+    const custom = customStartupSource("CULTURE-default.md");
     const oldAssets = "/mise/installs/npm-openrig-cli/0.6.2/node_modules/@openrig/cli/daemon/assets";
     const running = path.resolve(import.meta.dirname, "../assets");
     const meta = { deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] };
     const stored = [
       { path: "CULTURE-default.md", absolutePath: `${oldAssets}/guidance/CULTURE-default.md`, ownerRoot: oldAssets, ...meta },
       { path: "openrig-onboarding-01.md", absolutePath: `${oldAssets}/onboarding/01-world-and-purpose.md`, ownerRoot: oldAssets, ...meta },
-      { path: "CULTURE-default.md", absolutePath: "/project/CULTURE-default.md", ownerRoot: "/project", ...meta },
+      { path: "CULTURE-default.md", ...custom, ...meta },
     ];
     db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?").run(JSON.stringify(stored), seat.node.id);
     const delivered: Array<{ path: string; absolutePath: string; ownerRoot: string; required: boolean }> = [];
@@ -2128,7 +3026,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "issue 261" });
     expect(result.ok).toBe(true);
     expect(delivered.map((f) => f.absolutePath).sort()).toEqual([
-      "/project/CULTURE-default.md",
+      custom.absolutePath,
       `${running}/guidance/CULTURE-default.md`,
       `${running}/onboarding/01-world-and-purpose.md`,
     ].sort());
@@ -2185,6 +3083,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
   // #261 startup extension: shipped-spec startup files (kernel culture, agent role/startup context) follow the running install.
   it("#261 delivers shipped-spec startup files (pre- and post-launch) from the running install", async () => {
     const seat = seedSeat({ clean: true });
+    const custom = customStartupSource("culture/CULTURE.md");
     const oldSpecs = "/mise/installs/npm-openrig-cli/0.6.2/node_modules/@openrig/cli/daemon/specs";
     const runningSpecs = path.resolve(import.meta.dirname, "../specs");
     const kernel = "rigs/launch/kernel";
@@ -2192,7 +3091,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const stored = [
       { path: "culture/CULTURE.md", absolutePath: `${oldSpecs}/${kernel}/culture/CULTURE.md`, ownerRoot: `${oldSpecs}/${kernel}`, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] },
       { path: "guidance/role.md", absolutePath: `${oldSpecs}/${agent}/guidance/role.md`, ownerRoot: `${oldSpecs}/${agent}`, deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] },
-      { path: "culture/CULTURE.md", absolutePath: "/project/culture/CULTURE.md", ownerRoot: "/project", deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] },
+      { path: "culture/CULTURE.md", ...custom, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] },
     ];
     db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?").run(JSON.stringify(stored), seat.node.id);
     const delivered: string[] = [];
@@ -2203,7 +3102,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(delivered.sort()).toEqual([
       `${runningSpecs}/${agent}/guidance/role.md`,
       `${runningSpecs}/${kernel}/culture/CULTURE.md`,
-      "/project/culture/CULTURE.md",
+      custom.absolutePath,
     ].sort());
     const persisted = JSON.parse((db.prepare("SELECT resolved_files_json AS j FROM node_startup_context WHERE node_id=?").get(seat.node.id) as { j: string }).j) as Array<{ path: string; absolutePath: string; deliveryHint: string }>;
     expect(persisted.find((f) => f.path === "guidance/role.md")).toMatchObject({ absolutePath: `${runningSpecs}/${agent}/guidance/role.md`, deliveryHint: "send_text" });

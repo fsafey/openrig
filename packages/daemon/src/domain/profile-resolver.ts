@@ -1,7 +1,7 @@
 import nodePath from "node:path";
 import { readFileSync, realpathSync } from "node:fs";
 import { canonicalCompactionStrategy, canonicalContinuityMechanic } from "./agent-manifest.js";
-import { homedir as osHomedir } from "node:os";
+import { userHome } from "../openrig-compat.js";
 import type {
   AgentSpec, AgentResources, ProfileSpec, LifecycleDefaults,
   RigSpec, RigSpecPod, RigSpecPodMember, StartupBlock,
@@ -62,6 +62,9 @@ export interface ResolvedNodeConfig {
   resolvedSpecName: string;
   resolvedSpecVersion: string;
   resolvedSpecHash: string;
+  /** What the agent is for, in one person-facing line: the spec's `summary`, else the profile's, else null. Never the
+   *  spec's `description`, which is longer and written for agents. */
+  agentSummary: string | null;
   /**
    * Per-seat activity-detection tuning. Forwarded verbatim from
    * `profile.activity` after agent-manifest normalization. Currently
@@ -224,7 +227,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   if (runtime === "claude-code" || runtime === "codex" || runtime === "pi" || runtime === "omp-tui") {
     const discoveryPaths = {
       runtime: runtime as SkillRuntime,
-      homedir: ctx.homedir ?? osHomedir(),
+      homedir: ctx.homedir ?? userHome(),
       cwd,
       specInstallDir: ctx.specRoot,
       ...(ctx.skillsRoot ? { skillsRoot: ctx.skillsRoot } : {}),
@@ -262,7 +265,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   // topology selector (profile.uses.skills). System comes from catalog.yaml;
   // project comes from project.yaml install.skills. Topology resources that
   // are not catalog-managed retain the established AgentSpec/local behavior.
-  const catalogRoot = ctx.skillsRoot ?? nodePath.join(ctx.homedir ?? osHomedir(), ".openrig", "skills");
+  const catalogRoot = ctx.skillsRoot ?? nodePath.join(ctx.homedir ?? userHome(), ".openrig", "skills");
   const catalogResult = resolveSkillLoadout({
     catalogRoot,
     ...(ctx.systemSkills !== undefined ? { systemSkills: ctx.systemSkills } : {}),
@@ -446,6 +449,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
       resolvedSpecName: spec.name,
       resolvedSpecVersion: spec.version,
       resolvedSpecHash: baseSpec.hash,
+      agentSummary: summaryText(spec.summary) ?? summaryText(profile.summary) ?? null,
       // Slice 15 — pass through the parsed activity block (or undefined
       // when the profile didn't declare one). NodeLauncher applies the
       // default 3s when this is missing.
@@ -454,6 +458,11 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
       ...(skillWarnings.length ? { skillWarnings } : {}),
     },
   };
+}
+
+/** A declared summary as shown: trimmed text, or undefined for one that is absent, blank or not text. */
+function summaryText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
 function realDir(path: string): string {

@@ -4,6 +4,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { formatIntakeNote, streamIntakeQitemId, streamIntakeRecord, StreamIntakeCoordinator, STREAM_INTAKE_TAG } from "../src/domain/stream-intake.js";
+import { readInboxWork } from "../src/domain/queue-inbox-wait.js";
+import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import type { StreamItem } from "../src/domain/stream-store.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
@@ -191,10 +193,15 @@ describe("StreamIntakeCoordinator", () => {
       expect(rowBefore.priority).toBe("routine");
       expect(sends).toHaveLength(1);
 
+      const { cursor } = readInboxWork(queueRepo, "queue.worker", null);
+      const progress = lastMeaningfulTransition(db, rowBefore.qitemId);
       streamStore.emit({ sourceSession: "dev@s", body: "Urgent problem!", hintUrgency: "critical", hintDestination: "reviewer@kernel" });
       await new Promise((r) => setTimeout(r, 50));
       const rowAfter = queueRepo.getById(rowBefore.qitemId)!;
       expect(rowAfter.priority).toBe("urgent");
+      expect(readInboxWork(queueRepo, "queue.worker", cursor).items)
+        .toMatchObject([{ qitemId: rowBefore.qitemId, priority: "urgent" }]);
+      expect(lastMeaningfulTransition(db, rowBefore.qitemId)).toEqual(progress);
 
       // Verify re-wake was triggered with urgent admission
       expect(sends).toHaveLength(2);
@@ -245,6 +252,30 @@ describe("StreamIntakeCoordinator", () => {
       expect(sends).toHaveLength(2);
       expect(sends[1]!.target).toBe("queue.worker");
       expect(sends[1]!.opts.urgent).toEqual({ by: "OpenRig" });
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("returns an intake update after the cursor when the tagged task has an ordinary ID", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+    const destination = "queue.worker";
+    const row = await queueRepo.create({
+      sourceSession: "intake@team", destinationSession: destination, body: "Existing intake batch",
+      tags: [STREAM_INTAKE_TAG], nudge: false,
+    });
+    expect(row.qitemId).not.toMatch(/^qitem-stream-intake-/);
+    const { cursor } = readInboxWork(queueRepo, destination, null);
+    const progress = lastMeaningfulTransition(db, row.qitemId);
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination });
+    coordinator.start();
+    try {
+      streamStore.emit({ sourceSession: "dev@s", body: "Another routine observation" });
+      await vi.waitFor(() => expect(queueRepo.listTransitions(row.qitemId).at(-1)?.transitionNote)
+        .toContain("Stream observation added:"));
+      expect(readInboxWork(queueRepo, destination, cursor).items)
+        .toMatchObject([{ qitemId: row.qitemId, priority: "routine" }]);
+      expect(lastMeaningfulTransition(db, row.qitemId)).toEqual(progress);
     } finally {
       coordinator.stop();
     }
@@ -935,7 +966,8 @@ describe("StreamIntakeCoordinator", () => {
     });
     coord1.start();
     const item0 = streamStore.emit({ sourceSession: "test@s", body: "Initial item 0" });
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.waitFor(() => expect(queueRepo.list({ destinationSession: "queue.worker" })[0]?.body)
+      .toContain(item0.streamItemId));
     coord1.stop();
 
     // Close the initial intake queue row so subsequent intake items open fresh rows or notes
@@ -977,11 +1009,12 @@ describe("StreamIntakeCoordinator", () => {
     coord2.start();
 
     // Wait for page 1 to process and page 2 to fail
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.waitFor(() => expect(pageQueries).toBeGreaterThanOrEqual(2));
 
-    // Emit live item while catch-up is incomplete
+    // Emit live item while catch-up is incomplete; wait for its failed recovery attempt.
+    const queriesBeforeLive = pageQueries;
     const liveItem = streamStore.emit({ sourceSession: "test@s", body: "Live item 3 during failure" });
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.waitFor(() => expect(pageQueries).toBeGreaterThan(queriesBeforeLive));
 
     // Cursor must NOT have moved to liveItem or past item1
     const cursorMid = db.prepare("SELECT last_sort_key FROM stream_intake_cursor WHERE id = 1").get() as {
@@ -1005,13 +1038,16 @@ describe("StreamIntakeCoordinator", () => {
     // 4. Recover: clear failure and trigger recovery through a live emit
     failPage2 = false;
     const recoverItem = streamStore.emit({ sourceSession: "test@s", body: "Live item 4 triggering recovery" });
-    await new Promise((r) => setTimeout(r, 50));
 
     // After recovery, item 2, held liveItem, and recoverItem must all have been processed, and cursor advanced to recoverItem
-    const cursorAfter = db.prepare("SELECT last_sort_key FROM stream_intake_cursor WHERE id = 1").get() as {
-      last_sort_key: string;
-    };
-    expect(cursorAfter.last_sort_key).toBe(recoverItem.streamSortKey);
+    await vi.waitFor(() => {
+      const cursorAfter = db.prepare("SELECT last_sort_key FROM stream_intake_cursor WHERE id = 1").get() as {
+        last_sort_key: string;
+      };
+      expect(cursorAfter.last_sort_key).toBe(recoverItem.streamSortKey);
+    });
+    // The cursor commits before catch-up's final yield and held-item replay. Wait for both phases before snapshots.
+    await vi.waitFor(() => expect(coord2).toMatchObject({ catchingUp: false, processing: false }));
 
     // Check that item 2 was handled first, then held liveItem, then recoverItem, in order
     const afterRows = queueRepo.list({ destinationSession: "queue.worker", state: "pending" });

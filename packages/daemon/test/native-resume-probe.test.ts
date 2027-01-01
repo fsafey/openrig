@@ -16,6 +16,42 @@ const currentUpdatePrompt = fs.readFileSync(new URL("./fixtures/codex-update-0.1
 // https://github.com/openai/codex/blob/b412ff32c417f855c2b2d1581b77058eed87c84b/codex-rs/tui/src/onboarding/snapshots/codex_tui__onboarding__trust_directory__tests__renders_snapshot_for_git_repo.snap
 const currentTrustPrompt = fs.readFileSync(new URL("./fixtures/codex-trust-0.156.1.txt", import.meta.url), "utf8");
 const firstLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-first-login.txt", import.meta.url), "utf8");
+const additionalDirectoryPrompt = fs.readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+  .split("\n").filter(row => !row.startsWith("# ")).join("\n").trimEnd();
+
+describe("Claude additional-directory trust", () => {
+  const probe = (paneContent: string) => assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent,
+    claudeAutoIdentityVerified: true, claudeResumeIdentityVerified: true });
+  const composer = `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)`;
+
+  it.each([additionalDirectoryPrompt, "Claude Code v2.1.357\n" + additionalDirectoryPrompt,
+    additionalDirectoryPrompt.replace("❯ No, start without it", "  No, start without it").replace("  Yes, add it", "❯ Yes, add it"),
+    additionalDirectoryPrompt.slice(additionalDirectoryPrompt.indexOf("❯ No, start without it"))])(
+    "needs an operator even with a native process/header and either choice focused", screen => {
+      expect(probe(screen)).toMatchObject({ status: "attention_required", code: "claude_additional_directory_gate",
+        detail: expect.stringContaining("OpenRig does not answer") });
+    });
+
+  it.each([" Adding a new directory:", additionalDirectoryPrompt.split("\n").slice(0, -3).join("\n"),
+    additionalDirectoryPrompt.split("\n").slice(0, -1).join("\n")])("waits for a partially drawn directory dialog", screen => {
+    expect(probe(screen)).toMatchObject({ status: "inconclusive", code: "awaiting_runtime" });
+  });
+
+  it("keeps a header-like path inside the dialog from hiding the gate", () => {
+    const screen = additionalDirectoryPrompt.replace("/fixture/topology/rigs/demo/seats/dev-builder", " /fixture/path\nClaude Code v2.1.357\nmore-path");
+    expect(probe(screen)).toMatchObject({ status: "attention_required", code: "claude_additional_directory_gate" });
+    expect(probe(screen + "\n" + composer).status).toBe("resumed");
+  });
+
+  it.each([
+    additionalDirectoryPrompt + "\n" + composer,
+    "Claude Code v2.1.357\n● Earlier prompt:\n" + additionalDirectoryPrompt.split("\n").map(row => "> " + row).join("\n"),
+    "Claude Code v2.1.357\n● Earlier prompt:\n" + additionalDirectoryPrompt.split("\n").map(row => "  " + row).join("\n"),
+    `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ ${additionalDirectoryPrompt}\n${"─".repeat(60)}`,
+  ])("does not gate a dismissed dialog, quoted text or a draft", screen => {
+    expect(probe(screen).status).toBe("resumed");
+  });
+});
 const legacyFirstLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-first-login-0.162.1.txt", import.meta.url), "utf8");
 const apiKeyLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-api-key-login.txt", import.meta.url), "utf8");
 const narrowFirstLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-first-login-80x24.txt", import.meta.url), "utf8");
@@ -194,8 +230,65 @@ describe("native resume probe", () => {
         ? { status, code: "login_required", loginRefusal: { message: "Not logged in · Please run /login", row: "result" } } : { status });
     });
   });
+  // #4895: a 22-column pane cuts the footer to its model field. The reporter's capture, as given.
+  describe("a footer cut to its model field at narrow width", () => {
+    const narrowCapture = [
+      "──────────────────────",
+      "› Ask Codex to do any",
+      "──────────────────────",
+      "  GPT-6.2-Sol medium …",
+      "  ← for agents",
+    ].join("\n");
+    it.each(["sh", "codex"])("recognizes the reported screen under a verified Codex process, pane command %s", (paneCommand) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand, paneContent: narrowCapture, codexProcessVerified: true }))
+        .toMatchObject({ status: "resumed", code: "active_runtime" });
+    });
+    it.each([["sh", "returned_to_shell"], ["codex", "awaiting_runtime"]])(
+      "needs the verified process: pane command %s stays %s", (paneCommand, code) => {
+        expect(assessNativeResumeProbe({ runtime: "codex", paneCommand, paneContent: narrowCapture }).code).toBe(code);
+      });
+    it.each([
+      "  GPT-6.2-Sol medium…",
+      "  GPT-6.2-Sol medium ·…",
+      "  gpt-6.2 high …",
+      "  local-model-7b medium …",
+      "  Daybreak Blue high …",
+    ])("recognizes other cuts that leave one whole model field: %s", (footer) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent: `› Continue\n${footer}`,
+        codexProcessVerified: true }).status).toBe("resumed");
+    });
+    it.each([
+      "› Continue\n  GPT-6.2 is not …",
+      "› Continue\n  Notes on GPT-6.2-Sol …",
+      "› Continue\n  Context 81% left …",
+      "› Continue\n  GP…",
+      "› Continue\n  GPT-6.2-Sol medium",
+      "  GPT-6.2-Sol medium …\n› Continue",
+      "$ echo '  GPT-6.2-Sol medium …'",
+    ])("does not read prose, a model-less cut, an uncut field or a row above the composer as a footer: %s", (paneContent) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).status).not.toBe("resumed");
+    });
+    it.each([
+      [firstLoginPrompt, "login_required"],
+      [currentUpdatePrompt, "update_gate"],
+      [currentTrustPrompt, "trust_gate"],
+      ["Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "trust_gate"],
+      ["Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook_trust_gate"],
+      ["› 1. gpt-8-example\n  2. gpt-8-other", "model_selection_gate"],
+    ])("keeps a later gate authoritative over a cut footer", (panel, code) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent: `${narrowCapture}\n${panel}`,
+        codexProcessVerified: true }).code).toBe(code);
+    });
+    it("does not dismiss a legacy trust panel drawn above a cut footer", () => {
+      const paneContent = ["Do you trust the contents of this directory?", "› 1. Yes, continue", "  2. No",
+        "› Continue", "  GPT-6.2-Sol medium …"].join("\n");
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent, codexProcessVerified: true }))
+        .toMatchObject({ status: "inconclusive", code: "trust_gate" });
+    });
+  });
   describe("issue116 headerless custom status lines", () => {
-    const reportedFooter = "  5h 71% left · weekly 24% left · GPT-6-Astra high · Context 81% left";
+    const reportedFooter ="  5h 71% left · weekly 24% left · GPT-6-Astra high · Context 81% left";
     it.each(["›", "»"])("recognizes the reported footer below a %s conversation prompt", (prompt) => {
       expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh",
         paneContent: `Restored conversation\n${prompt} Continue\n${reportedFooter}`,
@@ -450,7 +543,7 @@ describe("native resume probe", () => {
 
   it("builds a Codex no-profile resume with the explicit -s workspace-write floor flag and operational launch arg", () => {
     expect(buildNativeResumeCommand("codex", "019d-token")).toBe(
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume '019d-token'"
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume '019d-token'"
     );
   });
 
@@ -535,6 +628,41 @@ describe("native resume probe", () => {
   it("reads an auto-mode composer whose header scrolled out as Claude's drawn screen, not the process alone", () => {
     const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude",
       paneContent: `● Done.\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ auto mode on (shift+tab to cycle)` });
+    expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
+    expect(probe.foregroundOnly).toBeUndefined();
+  });
+
+  it("reads a bypass-permissions composer whose header scrolled out as Claude's drawn screen, not the process alone", () => {
+    const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude",
+      paneContent: `● Done.\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)` });
+    expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
+    expect(probe.foregroundOnly).toBeUndefined();
+  });
+
+  it("reads the bypass footer with its trailing hint as Claude's drawn screen", () => {
+    const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude",
+      paneContent: "● Done.\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents" });
+    expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
+    expect(probe.foregroundOnly).toBeUndefined();
+  });
+
+  it("does not let the bypass footer override a failed resume-identity check", () => {
+    expect(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", claudeResumeIdentityVerified: false,
+      paneContent: "● Done.\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)" }).status).not.toBe("resumed");
+  });
+
+  it.each([
+    "● Done.\n  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+    "❯ \nThe manual says bypass permissions on (shift+tab to cycle)",
+    "❯ \n  ⏵⏵ bypass permissions on",
+    "❯ \n  ⏸ plan mode on (shift+tab to cycle)",
+  ])("keeps a screen without the composer row and exact bypass footer foregroundOnly: %s", (paneContent) => {
+    expect(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent }))
+      .toMatchObject({ status: "resumed", foregroundOnly: true });
+  });
+
+  it("still reads an accept-edits composer as Claude's drawn screen, as before", () => {
+    const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent: "❯ \n  ⏵⏵ accept edits on (shift+tab to cycle)" });
     expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
     expect(probe.foregroundOnly).toBeUndefined();
   });
@@ -1423,6 +1551,15 @@ describe("native resume probe", () => {
         code: "codex_auth_refusal",
         detail: "Codex could not refresh the stored access token; an operator must sign in again before the session can resume.",
       };
+
+      it("keeps a sign-in refusal current above a ruled Codex box", () => {
+        const rule = "─".repeat(80);
+        const box = [rule, "› Ask Codex to do anything", rule, "  GPT-6.3-Astra default · C:\\work"];
+        expect(probe("codex", [oldRefusal, "", ...box])).toEqual(authRefusal);
+        expect(probe("codex", [oldRefusal, rule, "› My draft", "  › a quote", ...box.slice(2)])).toEqual(authRefusal);
+        expect(probe("codex", [oldRefusal, "• Recovered", ...box]).code).not.toBe("codex_auth_refusal");
+        expect(probe("codex", [oldRefusal, rule, ...composer]).code).not.toBe("codex_auth_refusal");
+      });
 
       it("old refusals followed by later turns and a healthy composer read as the working conversation", () => {
         expect(probe("codex", [header, oldRefusal, "› Please continue the task", "• Continued; the tests pass.", "", ...composer]))

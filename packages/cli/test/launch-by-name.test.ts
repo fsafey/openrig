@@ -191,6 +191,19 @@ function daemonWithRows(rows: unknown[]) {
 const BAD_ROWS: Array<[string, unknown]> = [["null", null], ["a primitive", 7], ["a row without an id", { name: "zzz" }]];
 
 describe("a malformed row in the rig list never refuses a valid id, and doesn't hide a match", () => {
+  it("keeps the raw handle when the only local name match has no id", async () => {
+    const d = daemonWithRows([null, { name: "alpha", archivedAt: null }]);
+    await launch(d, ["alpha", "worker"]);
+    expect(d.posts.map((p) => p.path)).toEqual(["/api/rigs/alpha/nodes/worker/launch"]);
+  });
+
+  it("still refuses an ambiguous local name when one match has no id", async () => {
+    const d = daemonWithRows([{ name: "alpha", archivedAt: null }, ...RIGS]);
+    await launch(d, ["alpha", "worker"]);
+    expect(d.posts).toEqual([]);
+    expect(err.join("\n")).toContain("'alpha' matches 2 rigs");
+  });
+
   for (const [badName, bad] of BAD_ROWS) {
     for (const where of ["before", "after"] as const) {
       for (const r of ROUTES) {
@@ -207,11 +220,10 @@ describe("a malformed row in the rig list never refuses a valid id, and doesn't 
           }
         });
       }
-      it(`local, ${badName} ${where}: by name resolves over the readable rows, or keeps the raw name`, async () => {
+      it(`local, ${badName} ${where}: by name resolves over the readable rows`, async () => {
         const d = daemonWithRows(listWithBadRow(bad, where, "summary"));
         await launch(d, ["alpha", "worker"]);
-        // The shared local resolver throws on a null row; the launch then keeps the raw handle, as before this change.
-        expect(d.posts.map((p) => p.path)).toEqual([`/api/rigs/${bad === null ? "alpha" : ALPHA}/nodes/worker/launch`]);
+        expect(d.posts.map((p) => p.path)).toEqual([`/api/rigs/${ALPHA}/nodes/worker/launch`]);
       });
       it(`rig down --host, ${badName} ${where}: by id and by name tear down that rig`, async () => {
         for (const handle of [ALPHA, "alpha"]) {
@@ -305,4 +317,15 @@ describe("rig launch over a live session", () => {
     expect(out.join("\n")).toContain(`Node worker has a live session in rig alpha (${ALPHA}), so it wasn't relaunched. Its agent isn't proven running.`);
     expect(out.join("\n")).not.toMatch(/is already running/);
   });
+});
+
+describe("rig launch --keep-model reaches the single-node route with its snapshot", () => {
+  for (const hostArgs of [[], ["--host", "h1"]]) {
+    it(`posts the kept model and snapshot${hostArgs.length ? " on --host" : " locally"}`, async () => {
+      const d = daemon("rigs", hostArgs.length ? "ps" : "summary");
+      await launch(d, ["alpha", "worker", "--snapshot-id", "snap-1", "--keep-model", "gpt-6.1-sol", ...hostArgs]);
+      expect(d.posts).toEqual([{ path: `/api/rigs/${ALPHA}/nodes/worker/launch`, body: { snapshotId: "snap-1", keepModel: "gpt-6.1-sol" } }]);
+      expect(process.exitCode ?? 0).toBe(0);
+    });
+  }
 });

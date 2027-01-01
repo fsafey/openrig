@@ -234,6 +234,12 @@ describe("provider routes", () => {
       expect(launchSingleNode).toHaveBeenLastCalledWith(rig.id, "dev.a", expect.objectContaining({ snapshotId: "snap-1", keepPane: true, keepEffort: "high",
         onLaunchEffort: expect.any(Function) }));
       expect(tmux.killSession).not.toHaveBeenCalled();
+      // A launch can fall back and then stop at a native prompt without reporting a resumed seat.
+      for (const warnings of [["Claude Auto is unavailable; this launch uses its normal permission behavior."], []]) {
+        launched = { ok: true, launched: [{ logicalId: "dev.a", status: "attention_required", error: "Permission prompt" }], warnings };
+        expect(await lent.relaunchInPane(rig.id, "dev.a", "snap-1"))
+          .toMatchObject({ ok: false, effect: "unknown", code: "attention_required", warnings });
+      }
       // Restore's stops before it touches the seat leave it unchanged; anything else after the launch began is unknown.
       launched = { ok: true, launched: [{ logicalId: "dev.a", status: "awaiting-decision", error: "decide first" }] };
       expect(await lent.relaunchInPane(rig.id, "dev.a", "snap-1")).toMatchObject({ ok: false, effect: "none", code: "awaiting-decision" });
@@ -400,6 +406,8 @@ describe("provider routes", () => {
         expect(inventory?.lifecycleState).toBe("recoverable");
       } else {
         expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:false,why:expect.stringContaining("stops for a decision")});
+        // The fresh-start step names the seat and the --reason `rig seat launch` requires, so it runs as written.
+        expect((forecast as { why: string }).why).toMatch(/rig seat launch '[^']+@[^']+' --fresh --reason "<why>"/);
         expect(inventory?.lifecycleState).toBe("detached");
       }
       // The same seat with no pod: only --snapshot-id restores it, and this snapshot recorded it absent, so no launch resumes

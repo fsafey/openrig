@@ -1,8 +1,8 @@
 # Core app human-answer job (v1)
 
-`/api/apps/v1` is an instance-local, versioned facade for one job: see a structured
-human question, answer as a registered person, recover that submission, and follow
-its actual recorded answer and linked work. Internal attention, queue, Mission
+`/api/apps/v1` is an instance-local, versioned facade for two jobs. The human-answer job is to see a structured human
+question, answer as a registered person, recover that submission, and follow its actual recorded answer and linked
+work. The [run-read grant](#run-read-grant) is to read exec runs' event streams. Internal attention, queue, Mission
 Control, activity and event routes remain internal interfaces. This facade does
 not change their existing authentication or local-client behavior.
 
@@ -76,15 +76,17 @@ All paths below are relative to `/api/apps/v1`; all responses use
 
 | Request | Meaning |
 | --- | --- |
-| `GET /needs-me?actor=<canonical person>` | Current executable structured asks in that person's existing Feed perspective; capped at 1000 with explicit source coverage. |
+| `GET /needs-me?actor=<canonical person>[&view=all]` | Current executable structured asks in that person's existing Feed perspective, which is the routing default: what needs them. With `view=all`, every person's asks, which any colleague may answer as themselves. The answer's `view` says which (`actor` or `all`); any other `view` is 400 `unsupported_view`. Capped at 1000 with explicit source coverage. |
 | `GET /requests/:requestId?actor=...` | Durable request read, including body/detail, actual question/option IDs, human answers, opaque `decisionRevision`, episode and actor-scoped links. |
 | `POST /answers/:answerId` | Submit an exact stable binding through the existing Mission Control answer owner. |
-| `GET /answers/:answerId?actor=...` | Read the immutable receipt or current recovery status; never repairs or writes. |
+| `GET /answers/:answerId?actor=...` | Read the immutable receipt or current recovery status of this app's submission, whichever of its people made it; never repairs or writes. The ID is this app's: another app's submission returns 404 here and shows in result reads. |
 | `GET /requests/:requestId/result?actor=...` | Read current actual return, permission and linked-work facts, separately from the submission receipt. |
 | `GET /work/:qitemId?requestId=...&actor=...` | Read only an item in that request's bounded recorded relation graph; unrelated IDs return 404. |
 | `GET /events` | App-authenticated SSE invalidations; no actor query is required. |
 
-Every actor-scoped hypermedia link includes the encoded canonical actor. The key
+Every actor-scoped hypermedia link includes the encoded canonical actor. A read of a
+submission another of the app's people made returns links for the reader's actor, so the
+reader can follow them with its own credential; the submission keeps its recorded actor. The key
 is singular `result`. Missing actors return 400; actors outside the credential's
 scope return 403. Needs-me excludes FYIs, resolve-only blockers, unstructured asks,
 pairing, positively stale permission requests and nonpending items. A direct unsupported
@@ -175,8 +177,11 @@ whatever its payload, returns the same `source_unavailable` without reexecuting.
 
 ## Follow recorded facts
 
-Result reads contain `request`, this app/actor's `submissions`, `answerReturn`,
+Result reads contain `request`, `submissions`, `answerReturn`,
 `permissionDecision`, `work`, `links`, `sources`, `readAt` and an opaque event cursor.
+`submissions` lists every app's and every person's submissions for the request, each
+attributed to its `appId` and `actor`, so a second app sees an answer is already in;
+another app's entry has no `links`. Work any app's submission captured is followed too.
 They follow actual `replyTo`, `handedOffFrom`, `blockedOn` and captured dependency
 edges only, with at most 100 nodes and 20 handoff hops. A handed-to **session** is
 not a queue ID: a successor must actually name the predecessor. Missing, remote,
@@ -217,3 +222,40 @@ rotation, lost POST response or partial/unavailable source, reread discovery,
 needs-me and all saved IDs. Keep tracked IDs independently of attention membership.
 Unknown event kinds require refresh; offline data is stale. Never invent a revision
 or infer completion from an absent card.
+
+## Run-read grant
+
+A credential can also read exec runs' events ([following a run's events](acp-agents.md#following-a-runs-events)), for
+the rigs it's granted. It's issued on the same owner route, with `run-read` alone or with `human-answer`:
+
+```
+POST /api/apps/v1/credentials
+{"appId":"example","actors":["human-example@external"],"job":"run-read","runs":{"rigs":["example-rig"]},"attribution":"app-attributed"}
+{"appId":"example","actors":["human-example@external"],"job":["human-answer","run-read"],"runs":{"rigs":["example-rig"]},"attribution":"app-attributed"}
+```
+
+- `runs.rigs` comes with `run-read` and only with it: 1 to 32 rig names. Without it, or with it but no `run-read`, the
+  answer is 422 `invalid_runs`. An unknown or repeated job is 422 `unsupported_job`.
+- The 201 `scope` names the job (or both), the actors, `read` when it has `human-answer`, and `runs`. The grant is
+  stored with the credential.
+- **What a rig grant covers.** It names rigs, not runs, so it can be given before any run exists, and a read doesn't
+  depend on a run being linked to a human question. It covers every run that ran in a named rig:
+  - other people's and other apps' runs in that rig, not only the actors';
+  - earlier runs still retained, including ones from before the credential was issued;
+  - runs of a rig since removed, while they're retained; and, since the grant is by name, a rig recreated under the same
+    name, whose runs it reads like the old rig's;
+  - a run whose row was moved to another rig since, under the same id (a fallback or `rig seat move-work`). The run ends
+    when its row moves, and stays readable by the rig it ran in, not by the row's new one.
+
+  Revoke the credential to end it.
+- A credential issued for `human-answer` alone, or before grants were stored, is exactly as it was. A `run-read`-only
+  credential reads no human questions: every human-answer route answers 403 `job_outside_scope`. Capabilities list
+  each credential's own jobs, with `links.runEvents` for `run-read`.
+
+`GET /api/apps/v1/runs/<runId>/events` is the run's stream, as the local route sends it (ids, `Last-Event-ID`,
+`?replay=all`, gaps, and the end after `run.outcome`). It answers only while the credential has `run-read`, the run ran
+in one of its rigs (rigs on this daemon: the rig of the seat that held the run's row), and neither the row nor the run
+is erased. Anything else, including a run that never existed, is the same 404 with no content, so run ids can't be
+probed. As with `/v1/events`, the credential, its actors and the grant are checked again as events go out (at most once
+a second) and every 15 s, and the stream ends once it no longer may read the run: within a second of a revocation while
+events flow. Nothing here writes, and internal reads are unchanged.

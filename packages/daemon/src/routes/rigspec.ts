@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { Hono } from "hono";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 import type { Context } from "hono";
 import type { RigSpecExporter } from "../domain/rigspec-exporter.js";
 import type { RigInstantiator, PodRigInstantiator } from "../domain/rigspec-instantiator.js";
@@ -38,6 +39,7 @@ function exportWarnings(exporter: RigSpecExporter, rigId: string, podAware: bool
     // #3395: what an export of a pooled rig drops: an unreadable stored pool block, and an edge that touches a pool agent.
     ...exporter.poolNotCarried(rigId).map((logicalId) => ({ logicalId, reason: "pool can't be read; not carried" })),
     ...exporter.poolEdgesNotCarried(rigId).map(({ from, to, kind }) => ({ logicalId: from, reason: `${kind} edge to ${to} touches a seat pool agent; not carried` })),
+    ...exporter.watchdogsNotCarried(rigId).map((reason) => ({ logicalId: "watchdogs", reason: `${reason}; not carried` })),
   ];
   return warnings.length ? { "X-OpenRig-Export-Warnings": encodeURIComponent(JSON.stringify(warnings)) } : {};
 }
@@ -70,6 +72,9 @@ export function handleExportYaml(c: Context): Response {
         "re-applying the spec with a pool block that can be used, or clear it with pool: {}.\n"));
     notCarried.push(...exporter.poolEdgesNotCarried(rigId)
       .map(({ from, to, kind }) => `# Not carried: the ${kind} edge from ${from} to ${to}, because it touches a seat pool agent, which an export leaves out.\n`));
+    // A reason can quote stored text with control characters (YAML refuses NUL); escaped, it stays one comment line.
+    notCarried.push(...exporter.watchdogsNotCarried(rigId)
+      .map((reason) => `# Not carried: watchdogs: ${escapeControlChars(reason)}.\n`));
     if (isPodAware) notCarried.push(...exporter.seatStartupTextNotCarried(rigId)
       .map(seat => `# Not carried: ${JSON.stringify(seat)}'s seat-specific startup text; inspect it before importing.\n`));
     const memberStartupOmissions = isPodAware ? exporter.memberStartupNotCarried(rigId)
@@ -120,6 +125,8 @@ rigspecImportRoutes.post("/", async (c) => {
   if (!validOperationId(header)) return c.json({ error: "Invalid X-OpenRig-Operation-Id" }, 400);
   const { instantiator, podInstantiator, rigRepo } = getDeps(c);
   const body = await c.req.text();
+  const policy = teamLifecyclePolicyResponse(c, "start", null);
+  if (policy) return policy;
 
   let raw: unknown;
   try {
@@ -332,3 +339,8 @@ rigspecImportRoutes.post("/preflight", async (c) => {
   const result = await preflight.check(spec);
   return c.json(result);
 });
+
+function escapeControlChars(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) =>
+    c === "\n" ? "\\n" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}

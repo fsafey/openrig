@@ -11,6 +11,9 @@
 // matches `rig specs add` shape (regular files only; no symlinks).
 
 import { Command } from "commander";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 import {
   cpSync,
   existsSync,
@@ -18,21 +21,23 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespaceContained, validateContextPackManifestForInstall } from "../lib/context-install.js";
 import { addGitContext, inspectGitContext, updateGitContext } from "../lib/context-git.js";
 import { ConfigStore } from "../config-store.js";
 import { DaemonClient, formatDaemonHostForUrl } from "../client.js";
-import { enumArg, renderCaughtTransportError } from "../cli-error.js";
+import { enumArg, renderCaughtTransportError, writeStdout } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
-import { resolveWorkPosition, type WorkInstallPlan } from "../lib/work-install.js";
+import { resolveWorkPosition, resolveWorkProject, type WorkInstallPlan } from "../lib/work-install.js";
+import { composeWorlds, worldContentLines, type WorldContent, type WorldWork } from "../lib/world-content.js";
 import {
   reconcileSkillLoadout,
   resolveSkillLoadout,
@@ -46,6 +51,8 @@ import { resolveRecapSeat, type RigSeat } from "../recap-seat.js";
 import { parseSessionName } from "../session-name.js";
 import type { StatusDeps } from "./status.js";
 import { reconstructionCommand } from "./context-reconstruction.js";
+import { addContextCheckCommands } from "./context-check.js";
+import { addCraftRefreshCommand } from "./context-craft-refresh.js";
 
 const contextRuntimeArg = enumArg(["claude-code", "claude", "codex"]);
 
@@ -118,6 +125,9 @@ interface PreviewWire {
 
 /** A write the OS refused for this process: a sandboxed seat's writable roots don't include the topology tree. */
 const WRITE_REFUSED_CODES = new Set(["EPERM", "EACCES", "EROFS"]);
+
+/** A project id the profile route takes (its bounded segment, as the route checks it). */
+const PROFILE_PROJECT_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function assertLocalGitClient(client: DaemonClient): void {
   if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(client.baseUrl).hostname)) {
@@ -253,6 +263,9 @@ Examples:
   rig context work-install --runtime claude-code
   rig context trace --rig factory --seat orch-lead --name LEARNED.md
   rig context trace --rig factory --pod dev --seat dev-qa --name LEARNED.md
+  rig context seat dev-qa@factory
+  rig context check --rig factory
+  rig context repair apply <id>
 `);
 
   cmd.addCommand(reconstructionCommand());
@@ -267,13 +280,13 @@ Examples:
     .option("--project <id>", "Exact project id from workspace.yaml")
     .option("--mission <id>", "Exact mission id under the selected project")
     .option("--slice <id>", "Exact slice id under the selected mission")
-    .option("--deliver", "Include the exact content of each extant planned file")
+    .option("--deliver", "Include the exact content of each extant planned file, then each System World and project world's composed fresh context")
     .option("--runtime <runtime>", "Inspect skills for claude-code (alias: claude) or codex", contextRuntimeArg)
     .option("--cwd <path>", "Agent working directory that receives skill projections (default: current directory)")
     .option("--topology <ids>", "Comma-separated topology/profile skill identities")
     .option("--apply-skills", "Reconcile selected skills into the runtime harness directory")
     .option("--json", "JSON output")
-    .action((opts: { project?: string; mission?: string; slice?: string; deliver?: boolean; runtime?: string; cwd?: string; topology?: string; applySkills?: boolean; json?: boolean }) => {
+    .action(async (opts: { project?: string; mission?: string; slice?: string; deliver?: boolean; runtime?: string; cwd?: string; topology?: string; applySkills?: boolean; json?: boolean }) => {
       if (opts.applySkills && opts.runtime === undefined) {
         console.error("invalid_runtime: --apply-skills requires --runtime claude-code (alias: claude) or codex");
         process.exitCode = 1;
@@ -342,6 +355,10 @@ Examples:
         });
         if (!skillProjection.ok) process.exitCode = 1;
       }
+      // --deliver also loads each selected world's content: the System World's refs (none when it's disabled, the
+      // replacement's when it's replaced), then the project's install.worlds. A world that couldn't be delivered is named.
+      const worldContent = opts.deliver ? await deliverWorlds(result, opts.runtime) : undefined;
+      if (worldContent?.some((world) => world.error)) process.exitCode = 1;
       if (opts.json) {
         const output = opts.deliver
           ? {
@@ -349,6 +366,7 @@ Examples:
               pieces: result.pieces.map((piece) => piece.exists
                 ? { ...piece, content: readFileSync(piece.path, "utf8") }
                 : piece),
+              worldContent,
               ...(skillLoadout ? { skillLoadout, skillProjection } : {}),
             }
           : { ...result, ...(skillLoadout ? { skillLoadout, skillProjection } : {}) };
@@ -364,6 +382,7 @@ Examples:
           console.log(`=== ${planned.altitude} ${planned.address} ===`);
           console.log(readFileSync(planned.path, "utf8"));
         }
+        for (const line of worldContentLines(worldContent ?? [])) console.log(line);
         printWorkInstallSelectors(result, (opts.topology ?? "").split(",").map((id) => id.trim()).filter(Boolean));
         if (skillProjection) {
           for (const receipt of skillProjection.receipts) {
@@ -421,18 +440,73 @@ Examples:
     }
     if (!daemonMayAnswer(status)) {
       // B8-1b: epistemic-matched language via the one helper (down ≠ busy).
-      const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+      throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
     }
     return deps.clientFactory(getDaemonUrl(status));
+  }
+
+  /** Each selected world's composed fresh context, for `work-install --deliver`. Never starts the daemon: when it isn't
+   *  answering, every world is named as not delivered with the reason. */
+  async function deliverWorlds(result: WorkInstallPlan, runtimeOpt: string | undefined): Promise<WorldContent[]> {
+    const selections = [
+      ...result.systemWorld.context.map((selection) => ({ selection, from: "system" as const })),
+      ...(result.worlds ?? []).map((selection) => ({ selection, from: "project" as const })),
+    ];
+    if (selections.length === 0) return [];
+    const requested = runtimeOpt ?? (process.env["OPENRIG_RUNTIME"] || "claude");
+    const runtime = requested === "claude-code" ? "claude" : requested;
+    let client: DaemonClient;
+    try {
+      client = await getClient();
+    } catch (err) {
+      const reason = `OpenRig isn't answering (${(err as Error).message})`;
+      return selections.map(({ selection, from }) => ({ ref: selection.ref, from, profile: null, pieces: [], error: reason }));
+    }
+    const sessionName = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
+    const own = sessionName ? parseSessionName(sessionName) : undefined;
+    const work = selectedWork(result);
+    return composeWorlds({
+      client,
+      selections,
+      runtime,
+      ...(own?.kind === "canonical" ? { seat: { rig: own.rig, seat: own.member } } : {}),
+      ...(work ? { work } : {}),
+      resolveRef: async (ref) => (await resolvePack(client, ref)).relativePath,
+    });
+  }
+
+  /** Pass the selected project identity so the daemon resolves the same catalog mission, not the workspace's copy. */
+  function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
+    const position = result.position;
+    if (!position.missionRoot || !position.mission) return undefined;
+    if (!position.sliceRoot) return { limit: "the profile route needs a slice as well as the mission; pass --slice" };
+    const store = new ConfigStore();
+    const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+    const workspaceRoot = real(String(store.resolveWithSource("workspace.root").value));
+    const slicesRoot = real(String(store.resolveWithSource("workspace.slices_root").value));
+    const missionRoot = real(position.missionRoot);
+    const sliceRoot = real(position.sliceRoot);
+    const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
+      && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
+    // Unbounded manifest/catalog IDs keep the legacy workspace readability check below.
+    if (position.projectId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(position.projectId)) {
+      if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
+      return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot),
+        outsideLegacyWorkTree: !readable };
+    }
+    return readable
+      ? { mission: position.mission, slice: basename(sliceRoot) }
+      : { limit: `${position.projectId ? `project '${position.projectId}' has an id the profile route cannot accept; ` : ""}the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
   }
 
   /** A rig's seats as the daemon records them, for mapping a recap's --seat by identity. Never starts the daemon. */
   async function rigSeats(rig: string): Promise<RigSeat[] | { unavailable: string }> {
     try {
       const client = await getClient();
-      const rigs = await client.get<Array<{ rigId: string; name: string }>>("/api/ps");
+      // The daemon's rig list is enough to resolve a name; /api/ps also builds every seat's projection.
+      const rigs = await client.get<Array<{ id: string; name: string }>>("/api/rigs");
       if (rigs.status !== 200 || !Array.isArray(rigs.data)) return { unavailable: `the daemon's rig list returned HTTP ${rigs.status}` };
-      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.rigId);
+      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.id);
       if (ids.length !== 1) return { unavailable: ids.length ? `${ids.length} rigs are named ${rig}` : `the daemon has no rig named ${rig}` };
       const nodes = await client.get<Array<{ logicalId: string; podNamespace?: string | null; canonicalSessionName: string | null }>>(
         `/api/rigs/${encodeURIComponent(ids[0]!)}/nodes`);
@@ -558,7 +632,7 @@ Examples:
           console.log(`${e.relativePath.padEnd(36)} ${e.name.padEnd(24)} v${String(e.version).padEnd(6)} ${(e.taxonomy ?? "—").padEnd(8)} ${String(e.files.length).padStart(2)} files  ~${String(e.derivedEstimatedTokens).padStart(6)} tokens  ${e.sourceType}  ${e.sourcePath}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -594,7 +668,7 @@ Examples:
           if (f.summary) console.log(`    ${f.summary}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -624,7 +698,7 @@ Examples:
         console.log("# ---");
         console.log(preview.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -654,7 +728,7 @@ Examples:
             throw new Error(res.data?.message ?? res.data?.error ?? `Daemon returned HTTP ${res.status} for resolve-address`);
           }
           if (opts.json) console.log(JSON.stringify(res.data, null, 2));
-          else console.log(res.data.text);
+          else writeStdout(res.data.text ?? "");
           return;
         }
         let entry: ContextPackEntryWire;
@@ -670,7 +744,7 @@ Examples:
               throw new Error(res.data?.message ?? res.data?.error ?? `Daemon returned HTTP ${res.status} for resolve-address`);
             }
             if (opts.json) console.log(JSON.stringify(res.data, null, 2));
-            else process.stdout.write(res.data.text ?? "");
+            else writeStdout(res.data.text ?? "");
             return;
           }
           if (exact.status === 400) throw new Error(exact.data?.message ?? `Unsafe context pack ref '${nameOrRef}'.`);
@@ -691,9 +765,9 @@ Examples:
           console.error(`Warning: ${bundle.missingFiles.length} file(s) referenced by manifest are missing on disk.`);
           for (const m of bundle.missingFiles) console.error(`  - ${m.path} (role: ${m.role})`);
         }
-        console.log(bundle.bundleText);
+        writeStdout(bundle.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -707,38 +781,21 @@ Examples:
     .description("Compose a context pack's atoms into the profile for one --situation and print it")
     .argument("<name-or-ref>", "Context pack name or path-like ref (its manifest must declare atoms)")
     .requiredOption("--situation <situation>", "fresh | handover | post-compaction")
-    // r1 4d obs 2: default from the seat's own environment — a codex seat that
-    // forgets the flag must not silently get a claude profile (mini-req 3 is
-    // the rule that the runtimes compose DIFFERENT profiles). Flag beats env;
-    // an unrecognized env value falls back to claude rather than erroring a
-    // surface the env owner may not control.
-    .option("--runtime <runtime>", "claude-code (alias: claude) or codex (default: $OPENRIG_RUNTIME, else claude-code)", contextRuntimeArg)
+    // Preserve community names for the daemon's registration check, including a remote daemon's presets.
+    .option("--runtime <runtime>", "Built-in runtime (claude is an alias for claude-code) or registered community harness (default: $OPENRIG_RUNTIME, else claude-code)")
     .option("--profile <profile>", "Named install profile declared by the pack (selection + ordered phases)")
     .option("--budget <tokens>", "Situation token budget — overage is REPORTED, never truncated")
     .option("--rig <rig>", "With --seat: grant read access to that seat's tree (seat: atoms)")
     .option("--seat <seat>", "With --rig: the seat whose tree seat: atoms may read")
+    .option("--project <id>", "Catalog project for mission/slice context")
     .option("--mission <mission>", "Grant read access to that mission's tree (mission: atoms)")
-    .option("--slice <slice>", "With --mission: compose the legacy default project/mission/slice SPEC walk")
+    .option("--slice <slice>", "With --mission: compose the selected project's conventional mission/slice SPEC walk")
     .option("--json", "JSON output (the full composed profile)")
-    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; mission?: string; slice?: string; json?: boolean }) => {
+    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; project?: string; mission?: string; slice?: string; json?: boolean }) => {
       try {
         const client = await getClient();
         const entry = await resolvePack(client, nameOrRef);
-        // r1 F2: the product's runtime vocabulary is "claude-code" / "codex"
-        // (the adapters' values, live on real seats) — map it EXPLICITLY. A
-        // genuinely unknown value falls back to claude WITH A VOICE: a future
-        // third runtime must not silently get a claude profile (the exact
-        // mini-req 3 hazard this default exists to close).
-        const envRuntime = process.env["OPENRIG_RUNTIME"];
-        let runtime = opts.runtime;
-        if (runtime === undefined) {
-          if (envRuntime === "codex") runtime = "codex";
-          else if (envRuntime === "claude-code" || envRuntime === "claude") runtime = "claude";
-          else {
-            if (envRuntime) console.error(`Warning: unrecognized OPENRIG_RUNTIME '${envRuntime}' — composing the claude profile; pass --runtime to override.`);
-            runtime = "claude";
-          }
-        }
+        let runtime = opts.runtime ?? (process.env["OPENRIG_RUNTIME"] || "claude");
         // Keep the composer/manifest key and returned metadata compatible.
         if (runtime === "claude-code") runtime = "claude";
         const params = new URLSearchParams({ ref: entry.relativePath, situation: opts.situation, runtime });
@@ -746,6 +803,43 @@ Examples:
         if (opts.budget !== undefined) params.set("budget", opts.budget);
         if (opts.rig !== undefined) params.set("rig", opts.rig);
         if (opts.seat !== undefined) params.set("seat", opts.seat);
+        if (opts.project !== undefined) params.set("project", opts.project);
+        else if (opts.mission !== undefined) {
+          // #5775 keeps a profile that names no project on workspace.slices_root, and so does this whenever that walk can serve the
+          // mission. Only when it can't (the mission isn't there) does a scoped profile take the project work-install selects (the
+          // seat's rig, else the working directory), when that project has the mission, and it says so. Neither has it: the request
+          // goes as before, and the warning names the --project to pass.
+          // Only for this home's own daemon: this home's paths say nothing about another daemon's workspace, whether it's on another
+          // host or another home on this machine (a loopback address alone doesn't say which). The client's bounded identity read
+          // (/healthz's selfHostId against this home's recorded origin) decides; a mismatch, or an identity that can't be read,
+          // sends the profile as it is, project-less.
+          const store = new ConfigStore();
+          const slicesRoot = String(store.resolveWithSource("workspace.slices_root").value);
+          if (!existsSync(join(slicesRoot, opts.mission)) && await client.localInstanceId() !== undefined) {
+            const selection = resolveWorkProject({
+              workspaceRoot: String(store.resolveWithSource("workspace.root").value),
+              catalogPath: String(store.resolveWithSource("workspace.catalog_path").value),
+              cwd: process.cwd(),
+              ...(process.env["OPENRIG_SESSION_NAME"] ? { sessionName: process.env["OPENRIG_SESSION_NAME"] } : {}),
+            }, []);
+            const chosen = "error" in selection || selection.selectedBy === "workspace" || !selection.projectId ? null : selection;
+            // An id the profile request can't carry (its bounded segment) is said, and the request goes as before.
+            const carried = chosen && PROFILE_PROJECT_SEGMENT.test(chosen.projectId!) ? chosen : null;
+            if (chosen && !carried) {
+              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}; the selected project's id '${chosen.projectId}' isn't one a request can carry, so none was sent: pass --project.`);
+            } else if (carried && existsSync(join(carried.missionsRoot, opts.mission))) {
+              params.set("project", carried.projectId!);
+              console.error(`Note: mission '${opts.mission}' isn't under ${slicesRoot}; using project '${carried.projectId}' (selected by ${carried.selectedBy}, as work-install selects it).`);
+            } else {
+              // Why no project was chosen, in the selection's own words, then what to pass.
+              const why = "error" in selection ? ` (${selection.error.code}: ${selection.error.message})` : "";
+              const pass = carried ? `the selected project is '${carried.projectId}', which doesn't have it either: pass --project <the project that has it>`
+                : "error" in selection && selection.error.candidates?.length ? `pass --project, one of: ${selection.error.candidates.join(", ")}`
+                : "pass --project <the project that has it>";
+              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}${why}; ${pass}.`);
+            }
+          }
+        }
         if (opts.mission !== undefined) params.set("mission", opts.mission);
         if (opts.slice !== undefined) params.set("slice", opts.slice);
         const res = await client.get<{
@@ -796,7 +890,7 @@ Examples:
           console.log("");
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -815,7 +909,7 @@ Examples:
     .requiredOption("--file <path>", "Markdown file containing the recap content")
     .action(async (opts: { rig?: string; seat?: string; file: string }) => {
       try {
-        const { writeSeatRecapAt, validateRecapContract } = await import("@openrig/daemon/seat-recap-store");
+        const { writeSeatRecapAt, validateRecapContract, RECAP_RESERVATION_WAIT_MS } = await import("@openrig/daemon/seat-recap-store");
         const content = readFileSync(opts.file, "utf-8");
         const topologyRoot = String(new ConfigStore().resolveWithSource("topology.root").value);
         const sessionName = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
@@ -830,9 +924,9 @@ Examples:
             ? "ADVISORY no-decisions-section: the authoring contract asks for decisions WITH rationale — conclusions alone are the lossy handoff shape."
             : `ADVISORY nonstandard-unverified-marker (line ${f.line}): use the canonical 'UNVERIFIED:' form so uncertain facts stay findable.`);
         }
-        let written: { path: string; superseded: number; daemonUrl?: string };
+        let written: { path: string; superseded: number; daemonUrl?: string; warnings?: string[] };
         try {
-          written = writeSeatRecapAt({ topologyRoot, rig: target.rig, seat: target.seat, content });
+          written = await writeSeatRecapAt({ topologyRoot, rig: target.rig, seat: target.seat, content });
         } catch (err) {
           if (!WRITE_REFUSED_CODES.has((err as NodeJS.ErrnoException).code ?? "")) throw err;
           // The daemon owns the topology tree (it primes RECAP.md at the next rebuild): it writes the same recap through
@@ -840,13 +934,17 @@ Examples:
           // that can't be reached is reported with its reason.
           console.error(`Note: this process can't write the topology tree (${(err as Error).message}), so the daemon writes the recap instead.`);
           const client = await getClient();
-          const res = await client.post<{ path?: string; superseded?: number; message?: string }>("/api/context-packs/seat-recap", { rig: target.rig, seat: target.seat, content });
+          const res = await client.post<{ path?: string; superseded?: number; message?: string; warnings?: string[] }>(
+            "/api/context-packs/seat-recap", { rig: target.rig, seat: target.seat, content },
+            { timeoutMs: RECAP_RESERVATION_WAIT_MS + 5_000 },
+          );
           if (res.status !== 200 || typeof res.data.path !== "string") throw new Error(res.data.message ?? `Daemon returned HTTP ${res.status}`);
-          written = { path: res.data.path, superseded: res.data.superseded ?? 0, daemonUrl: client.baseUrl };
+          written = { path: res.data.path, superseded: res.data.superseded ?? 0, daemonUrl: client.baseUrl, warnings: res.data.warnings };
         }
         console.log(`Recap written: ${written.path}${written.superseded > 0 ? ` (${written.superseded} superseded predecessor${written.superseded === 1 ? "" : "s"} retained)` : ""}`
           + (written.daemonUrl ? `, by the daemon at ${written.daemonUrl}` : ""));
         for (const note of target.notes) console.error(`Note: ${note}`);
+        for (const warning of written.warnings ?? []) console.error(`WARNING ${warning}`);
       } catch (err) {
         // A daemon write that timed out says its outcome is unknown, so it's checked before a retry supersedes it again.
         if (!renderCaughtTransportError(err)) console.error((err as Error).message);
@@ -1035,6 +1133,11 @@ Examples:
         process.exitCode = 1;
       }
     });
+
+  // What a seat was told, the gaps in it, and the repairs a person accepts. Reads, plus one accepted line change to a
+  // context source file; nothing is sent to a seat.
+  addContextCheckCommands(cmd, () => getClient());
+  addCraftRefreshCommand(cmd, () => getClient());
 
   return cmd;
 }

@@ -66,6 +66,26 @@ column above then applies only to a Codex seat whose plugin selection includes o
 exits 0 before running anything unless OpenRig gave that seat `OPENRIG_SEAT_PROJECT_DIR` and an explicit
 `OPENRIG_NODE`.
 
+**Under managed `disableSideloadFlags`.** Claude Code refuses `CLAUDE_CODE_PLUGIN_DIRS` at startup when its managed settings
+set `disableSideloadFlags`, so a Claude seat that gets it (any seat with `openrig-core`, its own skill plugin or a
+`plugin_dirs` entry) doesn't start. `rig config set launch.claude_sideload false` (default `true`) launches
+Claude seats without the variable on every path above. Such a seat doesn't load `openrig-core`, so these hooks don't run
+there, and its activity reports come only from the `claude_activity_hooks` copy in its `settings.local.json`, when its
+profile selects `claude_activity_hooks`; otherwise it reports no activity. Its skills,
+`openrig-core`'s included, are sent once it's ready as a list of files to read, as a Codex seat's are, and that list tells
+the agent `openrig-core`'s hooks don't run when the seat selected it; no list is sent at
+launch when it keeps none, and a native resume sends none (its result names where the list is). Its router lists the same
+files and says it is a file to read, not an installed skill. `rig skill loadout --seat <seat> --apply` sends a changed list
+to the running seat, an empty one included. Each launch's `--settings` allows reading that list, the seat's own skills and
+`openrig-core`'s, beside the restore reads, and nothing else; a relaunch that keeps the running Claude's arguments adds
+those reads with `--allowedTools`. A plugin-backed `agent_file`, `plugin_dirs` and a
+`CLAUDE_CODE_PLUGIN_DIRS` in the seat's `env:` are left out, and a relaunch that keeps the running Claude's arguments (a
+token-only `rig provider switch`, `rig seat restart <seat> --keep-conversation`) leaves out their `--agent openrig:<name>`,
+`--plugin-dir` and `--plugin-url`. Each launch names what the seat asked for and didn't get. When
+Claude's refusal is on the pane and the machine's managed settings file (`/etc/claude-code/managed-settings.json`, or
+`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS) sets `disableSideloadFlags`, the launch's reason
+suggests the setting. OpenRig changes nothing else, and retries nothing.
+
 Claude's additional firing signal is **transcript growth** — not turns (one turn
 can burn 200k tokens across fifty tool calls) and not wall-clock (the failure is
 sustained work, not elapsed time). Its default threshold is ~2.6MB of JSONL
@@ -186,8 +206,10 @@ With the switch on:
   as `--work-root` so it runs on its own; otherwise they are workspace.root's.
   The project-level chain appears only as labelled orientation.
 - A tag that does not resolve on this host is named, never replaced. A
-  retargeted handoff or a remote ancestor gives no assumed mission. A mission
-  named only in body text is not evidence.
+  retargeted handoff, a remote ancestor or a lineage id kept qualified by its
+  sender (`pushed:<host>:<id>`, `pulled:<entry>:<id>`) gives no assumed
+  mission, even when a local row has that id. A mission named only in body
+  text is not evidence.
 - A row that names a mission but no `project:` is read in the catalog project
   whose entry lists the seat's rig, when that project is healthy, and its label
   says the project was inferred from the seat's rig. A row whose mission
@@ -219,6 +241,26 @@ With the switch on:
 
 `trace-to-root.py --packet --work-candidates <path|->` renders the same packet
 by hand.
+
+## After a compaction: the work-context summary
+
+A post-compaction refocus opens with a short summary of the seat's work, ahead of the traces:
+
+- **The selected project install:** the project and how it was selected, its intent, the context files and skills it declares, and
+  each world's exact post-compaction profile command. It's read with `rig context work-install --json`, the same resolver as that
+  command.
+- **The current workflow packet:** its step, objective, close command and packet-bound guidance. It's read with
+  `rig queue whoami --json --workflow-packets`, which lists the seat's open packets on their instance's current frontier (up to 10).
+  The close command is printed whole, or, when it's longer than 1,500 bytes, a plain line names the `rig workflow show` command that
+  prints it.
+
+When several projects or several packets apply, the summary lists them all, each with the command to settle it, and chooses none.
+Missing or unavailable guidance is one plain line, and the restore continues. A seat with no project and no packet gets one line.
+The install part is bounded to 1,500 bytes and the workflow part to 3,000, and a cut says what was left out and where to read it.
+Because the summary comes first, the existing output limits keep it inline and move only the trace tail to the saved full text. An
+on-demand refocus doesn't include it. After a managed Claude compaction, it arrives with the restore request, like the traces.
+
+Without `--workflow-packets`, the `rig queue whoami` answer is unchanged.
 
 ## With nothing in progress: held and pending work as context
 

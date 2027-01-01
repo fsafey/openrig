@@ -48,7 +48,7 @@ describe("observed compactions (#4219)", () => {
   const sample = (n: number | null, sampledAt: string, generation: string | null = "g1") => ({
     availability: "known" as const, reason: null, source: "claude_statusline_json" as const, usedPercentage: 10, remainingPercentage: 90,
     contextWindowSize: 200000, totalInputTokens: 1, totalOutputTokens: 1, currentUsage: n === null ? null : usage(n), transcriptPath: null,
-    sessionId: "s", sessionName, sampledAt, fresh: true, occupantGeneration: generation ?? undefined,
+    sessionId: "own-session", sessionName, sampledAt, fresh: true, occupantGeneration: generation ?? undefined,
   });
   const hook = (hookEvent: string, subtype: string | null, occurredAt: string, generation: string | null = "g1", sessionId: string | null = "own-session") =>
     store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent, subtype, occurredAt, generation: generation ?? undefined, sessionId: sessionId ?? undefined });
@@ -194,6 +194,22 @@ describe("observed compactions (#4219)", () => {
     const g = read().occupants[0];
     expect(g).toMatchObject({ count: 0, unresolvedCount: 2, foreignCount: 0 });
     expect(g.observations).toHaveLength(2);
+  });
+
+  it("a sub-agent's SessionStart(compact) (it names its agent id) is not the seat's: not counted or listed, no reading, and the enforcer's read skips it", () => {
+    const since = Date.parse("2026-04-24T11:59:00.000Z");
+    // Claude Code runs the seat's hooks inside a sub-agent too, with the seat's own session id and an agent id.
+    store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", occurredAt: T0, generation: "g1",
+      sessionId: "own-session", hookAgentId: "agent-1" });
+    expect(read().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 0, foreignCount: 0, observations: [] });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM compaction_readings WHERE node_id = ?").get(nodeId)).toEqual({ n: 0 });
+    expect(store.findCompactSessionStart({ sessionName, sinceMs: since, generation: "g1" })).toBeNull();
+    // The seat's own report names no agent (null from a relay that sends it, absent from one that doesn't): counted, as before.
+    store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", occurredAt: "2026-04-24T12:10:00.000Z",
+      generation: "g1", sessionId: "own-session", hookAgentId: null });
+    hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z");
+    expect(read().occupants[0]).toMatchObject({ count: 2, unresolvedCount: 0, foreignCount: 0 });
+    expect(store.findCompactSessionStart({ sessionName, sinceMs: since, generation: "g1" })).toMatchObject({ observedAt: Date.parse("2026-04-24T12:10:00.000Z") });
   });
 
   it("the enforcer's read skips a helper's report and accepts an unstamped one: one rule for both", () => {

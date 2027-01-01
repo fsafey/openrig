@@ -1,4 +1,4 @@
-import { readClaudePermissionRules } from "./claude-permission-rules.js";
+import { readClaudePermissionRules, readClaudeDenyInsteadOfPrompting } from "./claude-permission-rules.js";
 import { readClaudeAutoModeForLaunch } from "./claude-auto-mode.js";
 import { readCodexMemberPermissions } from "./codex-member-permissions.js";
 import { isLaunchWrapperRuntime } from "./launch-wrapper.js";
@@ -7,7 +7,7 @@ import type { SessionRegistry } from "./session-registry.js";
 import type { PodRepository } from "./pod-repository.js";
 import type {
   LegacyRigSpec, LegacyRigSpecNode, LegacyRigSpecEdge,
-  RigSpec, RigSpecPod, RigSpecPodMember, RigSpecPodEdge, RigSpecCrossPodEdge,
+  RigSpec, RigSpecPod, RigSpecPodMember, RigSpecPodEdge, RigSpecCrossPodEdge, RigSpecWatchdog,
 } from "./types.js";
 import { RigNotFoundError } from "./errors.js";
 import { seatLaunchAdditionsForLaunch, seatLaunchAdditionsForNode } from "./seat-launch-additions.js";
@@ -185,6 +185,31 @@ export class RigSpecExporter {
       .map((node) => node.logicalId).sort();
   }
 
+  /** #4398: the stored declarations an export writes, and why it leaves out the rest. Pod-aware exports only. */
+  private exportedWatchdogs(rigId: string, rig: import("./types.js").RigWithRelations): { list: RigSpecWatchdog[]; notCarried: string[] } {
+    const stored = this.rigRepo.getRigWatchdogs(rigId);
+    if ("error" in stored) return { list: [], notCarried: [`${stored.error}; they stay stored as they are`] };
+    if (!this.isPodAware(rigId, rig)) {
+      return { list: [], notCarried: stored.list.map((decl) => `"${decl.id}": a rig without pods can't carry watchdogs`) };
+    }
+    const members = new Set(rig.nodes.filter((node) => node.podId != null).map((node) => node.logicalId));
+    return {
+      list: stored.list.filter((decl) => members.has(decl.target)),
+      notCarried: stored.list.filter((decl) => !members.has(decl.target))
+        .map((decl) => `"${decl.id}": its target ${decl.target} is not an exported member; it stays stored`),
+    };
+  }
+
+  /** #4398: why the export leaves out stored watchdog declarations, one reason per omission. */
+  watchdogsNotCarried(rigId: string): string[] {
+    const rig = this.exportableNodes(rigId);
+    return rig ? this.exportedWatchdogs(rigId, rig).notCarried : [];
+  }
+
+  private isPodAware(rigId: string, rig: import("./types.js").RigWithRelations): boolean {
+    return Boolean(this.podRepo) && (rig.nodes.some((n) => n.podId != null) || (this.podRepo?.getPodsForRig(rigId).length ?? 0) > 0);
+  }
+
   /** #3253: seats whose stored process_limits can't be read. The export leaves the field out of that seat, exports the
    *  rest of the rig, and keeps the stored value as it is. */
   processLimitsNotCarried(rigId: string): string[] {
@@ -205,9 +230,7 @@ export class RigSpecExporter {
     }
 
     // Detect pod-aware: any node has a non-null podId, or pods exist explicitly.
-    const isPodAware = rig.nodes.some((n) => n.podId != null) || (this.podRepo?.getPodsForRig(rigId).length ?? 0) > 0;
-
-    if (isPodAware && this.podRepo) {
+    if (this.isPodAware(rigId, rig)) {
       return this.exportPodAware(rigId, rig);
     }
 
@@ -252,6 +275,8 @@ export class RigSpecExporter {
       if (rules !== undefined) specNode.claudePermissions = rules;
       const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
       if (autoMode !== undefined) specNode.claudeAutoMode = autoMode;
+      const promptChoice = node.runtime === "claude-code" ? readClaudeDenyInsteadOfPrompting(this.db, node.id) : undefined;
+      if (promptChoice !== undefined) specNode.claudeDenyInsteadOfPrompting = promptChoice;
       if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") specNode.claudeTokenRef = node.claudeTokenRef;
       const envelope = node.runtime === "codex" ? readCodexMemberPermissions(this.db, node.id) : undefined;
       if (envelope !== undefined) specNode.codexPermissions = envelope;
@@ -344,7 +369,7 @@ export class RigSpecExporter {
     if (node.runtime === "claude-code" && typeof node.claudeRemoteControl === "boolean") member.claudeRemoteControl = node.claudeRemoteControl;
     // #2044: unlike the copied files, a seat's plugin channels are names the record keeps as the spec gave them, so
     // an export carries the ones its launch passes.
-    const channels = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.rigRepo.db, node.id).additions?.pluginChannels : undefined;
+    const channels = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.rigRepo.db, node.id, true).additions?.pluginChannels : undefined;
     if (channels?.length) member.pluginChannels = channels;
     // OPR.0.4.6.FAC1: a declared seat role exports with the pod
     // member (round-trip fidelity — export→import keeps the role).
@@ -356,6 +381,8 @@ export class RigSpecExporter {
     if (rules !== undefined) member.claudePermissions = rules;
     const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
     if (autoMode !== undefined) member.claudeAutoMode = autoMode;
+    const promptChoice = node.runtime === "claude-code" ? readClaudeDenyInsteadOfPrompting(this.db, node.id) : undefined;
+    if (promptChoice !== undefined) member.claudeDenyInsteadOfPrompting = promptChoice;
     if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") member.claudeTokenRef = node.claudeTokenRef;
     const envelope = node.runtime === "codex" ? readCodexMemberPermissions(this.rigRepo.db, node.id) : undefined;
     if (envelope !== undefined) member.codexPermissions = envelope;
@@ -386,6 +413,7 @@ export class RigSpecExporter {
     if (authored?.compactionStrategy) member.compactionStrategy = authored.compactionStrategy;
     if (authored?.mechanic) member.mechanic = authored.mechanic;
     if (authored?.coldStart !== undefined) member.coldStart = authored.coldStart;
+    if (authored?.onDemand !== undefined) member.onDemand = authored.onDemand;
     return member;
   }
 
@@ -452,6 +480,16 @@ export class RigSpecExporter {
           if (member.coldStart === undefined && savedPods[i]?.coldStart !== undefined) member.coldStart = savedPods[i]!.coldStart;
         });
       }
+      // The same for on_demand: the pod's value when every member's recipe agrees, else each member carries its pod's.
+      const podOnDemand = new Set(savedPods.map((saved) => saved?.onDemand));
+      if (podOnDemand.size === 1) {
+        const [onDemand] = podOnDemand;
+        if (onDemand !== undefined) podSpec.onDemand = onDemand;
+      } else {
+        members.forEach((member, i) => {
+          if (member.onDemand === undefined && savedPods[i]?.onDemand !== undefined) member.onDemand = savedPods[i]!.onDemand;
+        });
+      }
       const podFiles = startupLayers?.podStartupFiles?.[pod.namespace];
       const podActions = startupLayers?.podStartupActions?.[pod.namespace];
       if ((Array.isArray(podFiles) && podFiles.length > 0) || (Array.isArray(podActions) && podActions.length > 0)) {
@@ -489,6 +527,8 @@ export class RigSpecExporter {
     // #1631: culture_file and rig-level startup block round-trip through export.
     const cultureFile = startupLayers?.cultureFile;
     const startup = startupLayers?.startup;
+    // #4398: the applied declaration, never a job id, timestamp or history. What's left out is named by watchdogsNotCarried.
+    const watchdogs = this.exportedWatchdogs(rigId, rig).list;
 
     return {
       version: "0.2",
@@ -504,6 +544,7 @@ export class RigSpecExporter {
       ...(startup ? { startup } : {}),
       pods: podSpecs,
       edges: crossPodEdges,
+      ...(watchdogs.length > 0 ? { watchdogs } : {}),
     };
   }
 }

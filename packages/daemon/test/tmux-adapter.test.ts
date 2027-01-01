@@ -754,7 +754,7 @@ describe("TmuxAdapter", () => {
       });
       adapter.deliveryGuard = seat as unknown as SeatDeliveryGuard;
       expect(await adapter.sendKeys("dev@rig", ["Enter"]))
-        .toEqual({ ok: false, code: "draft_present", message: "Someone started typing; no input written." });
+        .toEqual({ ok: false, code: "draft_present", message: "Someone started typing; no input written.", inputIssued: false });
       expect(checks).toBe(2);
       expect(tmux.cmds().some(cmd => cmd.startsWith("tmux paste-buffer"))).toBe(false);
       expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
@@ -772,7 +772,7 @@ describe("TmuxAdapter", () => {
       let calls = 0;
       const beforeKeys = vi.fn(async () => { calls += 1; if (calls === 2) composer = "notice PERSONDRAFT-k7"; });
       expect(await adapter.sendKeys("dev@rig", ["Enter"], undefined, { beforeKeys }))
-        .toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent." });
+        .toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent.", inputIssued: false });
       expect(tmux.cmds().some(cmd => cmd.startsWith("tmux paste-buffer"))).toBe(false);
       expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
       expect(seat.noteSubmitted).not.toHaveBeenCalled();
@@ -1646,6 +1646,37 @@ describe("TmuxAdapter", () => {
         "tmux set-environment -t %3 -r HC_SCOPE",
         "tmux set-environment -t %3 -r CLAUDE_EFFORT",
         "tmux respawn-pane -t '%3' -e 'OPENRIG_NODE_ID=n' 'codex'",
+      ]);
+    });
+
+    // #3245: a name the caller removes (CLAUDE_CODE_PLUGIN_DIRS, for a Claude seat with launch.claude_sideload off) is removed
+    // on the pane's session even when only that session holds it, from an earlier launch's -e.
+    it("respawnPane marks a caller's removeEnv names removed on the pane's session, also when tmux's global environment lacks them", async () => {
+      const exec = execWithGlobal("PATH=/usr/bin\n");
+      await adapterFor(exec).respawnPane("%3", "sh", { env: { OPENRIG_NODE_ID: "n" }, removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] });
+      expect(exec.mock.calls.map((c) => c[0])).toEqual([
+        "tmux show-environment -g",
+        "tmux set-environment -t %3 -r CLAUDE_CODE_PLUGIN_DIRS",
+        "tmux respawn-pane -t '%3' -e 'OPENRIG_NODE_ID=n' 'sh'",
+      ]);
+    });
+
+    // A client's update-environment can put the name in the new session only, so the fresh pane restarts either way.
+    it("createSession removes a caller's removeEnv name and restarts the fresh pane, also when tmux's global environment lacks it", async () => {
+      const without = execWithGlobal("PATH=/usr/bin\n");
+      await adapterFor(without).createSession("s", undefined, undefined, { removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] });
+      expect(without.mock.calls.map((c) => c[0]).slice(2)).toEqual([
+        "tmux set-environment -t =s: -r CLAUDE_CODE_PLUGIN_DIRS",
+        "tmux respawn-pane -k -t %9",
+      ]);
+      const none = execWithGlobal("PATH=/usr/bin\n");
+      await adapterFor(none).createSession("s");
+      expect(none.mock.calls.map((c) => c[0]).slice(2)).toEqual([]);
+      const withIt = execWithGlobal("CLAUDE_CODE_PLUGIN_DIRS=/plugins\n");
+      await adapterFor(withIt).createSession("s", undefined, undefined, { removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] });
+      expect(withIt.mock.calls.map((c) => c[0]).slice(2)).toEqual([
+        "tmux set-environment -t =s: -r CLAUDE_CODE_PLUGIN_DIRS",
+        "tmux respawn-pane -k -t %9",
       ]);
     });
 

@@ -4,6 +4,11 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { codexCommandResumeToken } from "../src/domain/native-process-lineage.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 
+vi.mock("../src/domain/readiness-timeout.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/domain/readiness-timeout.js")>()),
+  resolveCodexPrereviewWindowSeconds: vi.fn(() => 45),
+}));
+
 const CODEX_FLOOR_EFFECT = {
   runtime: "codex",
   axis: "sandbox",
@@ -68,7 +73,7 @@ describe("CodexResumeAdapter", () => {
 
       expect(sendText).toHaveBeenCalledOnce();
       expect(sendText.mock.calls[0]![0]).toBe("r99-demo1-impl");
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo'");
       expect(sendKeys).toHaveBeenCalledOnce();
       expect(sendKeys.mock.calls[0]![1]).toEqual(["Enter"]);
       expect(sendText.mock.invocationCallOrder[0]).toBeLessThan(sendKeys.mock.invocationCallOrder[0]!);
@@ -79,7 +84,7 @@ describe("CodexResumeAdapter", () => {
       const tmux = mockTmux({ sendText, sendKeys: vi.fn(async () => ({ ok: true as const })) });
       const adapter = new CodexResumeAdapter(tmux, { codexLoginShell: () => true });
       await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'uuid-123' -C '/repo'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'uuid-123' -C '/repo'");
     });
 
     it("0.5.2-07: a SPEC-pinned model threads -m onto the legacy codex resume command", async () => {
@@ -90,7 +95,7 @@ describe("CodexResumeAdapter", () => {
 
       await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, undefined, "gpt-5.4-cheap");
 
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' resume 'uuid-123' -C '/repo'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' resume 'uuid-123' -C '/repo'");
     });
 
     it("#75: reasoning effort threads -c model_reasoning_effort onto the legacy codex resume command", async () => {
@@ -101,7 +106,7 @@ describe("CodexResumeAdapter", () => {
 
       await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, undefined, "gpt-5.4-cheap", "high");
 
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' -c 'model_reasoning_effort=\"high\"' resume 'uuid-123' -C '/repo'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' -c 'model_reasoning_effort=\"high\"' resume 'uuid-123' -C '/repo'");
     });
 
     // A seat whose saved directory differs from the one its conversation was recorded in (rig seat set-cwd) would otherwise
@@ -110,7 +115,7 @@ describe("CodexResumeAdapter", () => {
       const sendText = vi.fn(async () => ({ ok: true as const }));
       await new CodexResumeAdapter(mockTmux({ sendText })).resume("r99-demo1-impl", "codex_id", "uuid-123", "/work/seat dir");
       const command = (sendText.mock.calls[0] as unknown as [string, string])[1];
-      expect(command).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'uuid-123' -C '/work/seat dir'");
+      expect(command).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' resume 'uuid-123' -C '/work/seat dir'");
       expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("uuid-123");
     });
 
@@ -123,7 +128,7 @@ describe("CodexResumeAdapter", () => {
       await adapter.resume("r99-demo1-impl", "codex_last", null, "/repo");
 
       expect(sendText).toHaveBeenCalledOnce();
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume --last -C '/repo'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' resume --last -C '/repo'");
       expect(sendKeys).toHaveBeenCalledOnce();
     });
 
@@ -162,7 +167,7 @@ describe("CodexResumeAdapter", () => {
 
       await adapter.resume("r99-demo1-impl", "codex_id", "uuid; rm -rf /", "/repo");
 
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'uuid; rm -rf /' -C '/repo'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' resume 'uuid; rm -rf /' -C '/repo'");
     });
 
     it("profile-bearing resume uses -p flag after preflight passes", async () => {
@@ -185,7 +190,7 @@ describe("CodexResumeAdapter", () => {
       await new CodexResumeAdapter(mockTmux({ sendText }), { prepareSeatFolder })
         .resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
       expect(prepareSeatFolder).toHaveBeenCalledWith("r99-demo1-impl");
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo' --add-dir '/topology/rigs/demo/seats/r99-demo1-impl'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo' --add-dir '/topology/rigs/demo/seats/r99-demo1-impl'");
 
       const profileText = vi.fn(async () => ({ ok: true as const }));
       const profileFolder = vi.fn(() => "/topology/rigs/demo/seats/r99-demo1-impl");
@@ -204,7 +209,7 @@ describe("CodexResumeAdapter", () => {
       await new CodexResumeAdapter(mockTmux({ sendText }), { resolveGitAddDirs, prepareSeatFolder })
         .resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
       expect(resolveGitAddDirs).toHaveBeenCalledWith("/repo");
-      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo' --add-dir '/repo/.git' --add-dir '/topology/rigs/demo/seats/r99-demo1-impl'");
+      expect(sendText.mock.calls[0]![1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo' --add-dir '/repo/.git' --add-dir '/topology/rigs/demo/seats/r99-demo1-impl'");
 
       const profileText = vi.fn(async () => ({ ok: true as const }));
       const profileDirs = vi.fn(async () => ["/repo/.git"]);
@@ -263,11 +268,11 @@ describe("CodexResumeAdapter", () => {
   describe("verifyResume", () => {
     const fastOptions = { pollMs: 1, maxWaitMs: 5, sleep: async () => {} };
 
-    it("does not claim readiness from a Codex process name alone", async () => {
+    it("does not claim readiness from a Codex process name alone, and keeps the launch for attention", async () => {
       const adapter = new CodexResumeAdapter(mockTmux({
         getPaneCommand: async () => "codex", capturePaneContent: async () => "",
       }), fastOptions);
-      expect(await adapter.resume("pane", "codex_id", "same-id", "/repo")).toMatchObject({ ok: false, code: "resume_failed" });
+      expect(await adapter.resume("pane", "codex_id", "same-id", "/repo")).toMatchObject({ ok: false, code: "attention_required" });
     });
 
     it("probe returns resumed (codex foreground and ready prompt) -> { ok: true }", async () => {
@@ -371,7 +376,7 @@ describe("CodexResumeAdapter", () => {
       if (!result.ok) expect(result.message).toContain("returned to shell");
     });
 
-    it("probe stays inconclusive (unknown pane) past timeout -> { ok: false, code: 'resume_failed' }", async () => {
+    it("probe stays inconclusive (unknown pane) past timeout -> kept for attention, not claimed ready or failed", async () => {
       const adapter = new CodexResumeAdapter(
         mockTmux({
           getPaneCommand: async () => "unknown-binary",
@@ -384,8 +389,27 @@ describe("CodexResumeAdapter", () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.code).toBe("resume_failed");
-        expect(result.message).toContain("timed out");
+        expect(result.code).toBe("attention_required");
+        expect(result.message).toContain("launch retained");
+      }
+    });
+
+    // With Codex as the pane's foreground, a resume whose window ends at one of Codex's own screens is a live Codex a
+    // person can answer, so it's kept for attention with that screen's detail, never failed and rolled back.
+    it.each([
+      ["workspace trust", "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "workspace trust approval"],
+      ["hook review", "Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook trust approval"],
+      ["model selection", "› 1. gpt-8-example\n  2. gpt-8-other", "model selection"],
+      ["update", "Update available!", "update flow"],
+    ])("a codex foreground at the %s screen when the window ends -> kept for attention, not resume_failed", async (_name, screen, detail) => {
+      const adapter = new CodexResumeAdapter(mockTmux({ getPaneCommand: async () => "codex", capturePaneContent: async () => screen }), fastOptions);
+
+      const result = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
+
+      expect(result).toMatchObject({ ok: false, code: "attention_required" });
+      if (!result.ok) {
+        expect(result.message).toContain("launch retained");
+        expect(result.message).toContain(detail);
       }
     });
 
@@ -475,7 +499,7 @@ describe("a seat's own permission envelope on the legacy resume (argv only)", ()
   it("keeps the call unchanged without an envelope", async () => {
     const sendText = vi.fn(async () => ({ ok: true as const }));
     await new CodexResumeAdapter(mockTmux({ sendText })).resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
-    expect((sendText.mock.calls[0] as unknown as [string, string])[1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo'");
+    expect((sendText.mock.calls[0] as unknown as [string, string])[1]).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' resume 'uuid-123' -C '/repo'");
   });
 });
 
@@ -515,17 +539,18 @@ describe("CodexResumeAdapter launch_wrapper", () => {
     expect(beforeNativeDispatch).toHaveBeenCalled();
     expect(commandCalls).toEqual([{
       session: "r99-demo1-impl",
-      cmd: "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' -c 'model_reasoning_effort=\"high\"' resume 'uuid-123' -C '/repo'",
+      cmd: "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' -c 'model_reasoning_effort=\"high\"' resume 'uuid-123' -C '/repo'",
       target: {
         codexCwd: "/repo",
         runtime: "codex",
+        prereviewWindowSeconds: 45,
         codexHome: "/seat/codex-home",
         launchWrapper: wrapper,
         startOnFailedCorrection: expect.any(Function),
       },
     }]);
     expect((sendText.mock.calls[0] as unknown as [string, string])[1]).toBe(
-      "/usr/bin/env 'codex-wrapper' '--flag' '--' codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' -c 'model_reasoning_effort=\"high\"' resume 'uuid-123' -C '/repo'",
+      "/usr/bin/env 'codex-wrapper' '--flag' '--' codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' -c 'model_reasoning_effort=\"high\"' resume 'uuid-123' -C '/repo'",
     );
   });
 
@@ -541,7 +566,23 @@ describe("CodexResumeAdapter launch_wrapper", () => {
     const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
       false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
     expect(res.ok).toBe(true);
-    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home", startOnFailedCorrection: expect.any(Function) }]);
+    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", prereviewWindowSeconds: 45, nodeId: "node-7", codexHome: "/seat/codex-home", startOnFailedCorrection: expect.any(Function) }]);
+  });
+
+  // The fresh-launch adapter (CodexRuntimeAdapter.seatCommand) resolves this window the same way
+  // on every launch; a resume that omits the key is indistinguishable from an explicit 0 (see
+  // seat-launch-environment.test.ts), so a resume with a configured non-zero window must carry it.
+  it("passes the resolved Codex pre-review window to the launch environment, same as a fresh launch", async () => {
+    const targets: unknown[] = [];
+    const seatLaunchEnvironment = {
+      command: vi.fn(async (_session: string, cmd: string, target: unknown) => { targets.push(target); return cmd; }),
+    } as never;
+    const adapter = new CodexResumeAdapter(mockTmux({ sendText: vi.fn(async () => ({ ok: true as const })) }), { seatLaunchEnvironment });
+
+    const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
+      false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
+    expect(res.ok).toBe(true);
+    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home", prereviewWindowSeconds: 45, startOnFailedCorrection: expect.any(Function) }]);
   });
 
   // #3703 (Root, 12-08): the legacy resume opts in to starting when its launch correction fails, and the launch's warning
