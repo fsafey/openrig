@@ -179,8 +179,13 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     for (const n of [26, 200, 1600]) {
       const at = performance.now();
       const text = "\\".repeat(2 * n) + "X";
-      expect(withoutToken(text, "\\".repeat(n) + "Z")).toBe(text);
-      expect(performance.now() - at).toBeLessThan(1000);
+      const result = withoutToken(text, "\\".repeat(n) + "Z");
+      const elapsed = performance.now() - at;
+      // The longest pattern can exceed V8's stack on Node 22. As in the long-token case
+      // above, the only other permitted result is withholding the entire message.
+      if (n === 1600) expect([text, "[its words are withheld: they couldn't be checked for the token]"]).toContain(result);
+      else expect(result).toBe(text);
+      expect(elapsed).toBeLessThan(1000);
     }
     const T = "k\\e\\y";
     for (const echoed of [T, JSON.stringify(T).slice(1, -1), encodeURIComponent(T)]) expect(withoutToken(`bad credential ${echoed}.`, T)).toBe("bad credential [token removed].");
