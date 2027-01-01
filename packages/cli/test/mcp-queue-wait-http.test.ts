@@ -159,6 +159,7 @@ describe("bounded rig_queue_show over HTTP", () => {
   const gatewayNotices = () => makeQueuePorts(repo, { loadHumanRegistry: loadPeople }).listHumanAlerts({});
 
   describe("conversation answer wait", () => {
+    // Real loopback requests need short transport timers to run even between waitFor polls.
     const question = async (id: string, position: number, conversationId = "call-one", lateAnswer = true) => {
       const result = await client.callTool({ name: "rig_queue_create", arguments: {
         qitemId: id, destination: LEAD, body: "Question", lateAnswer,
@@ -216,7 +217,7 @@ describe("bounded rig_queue_show over HTTP", () => {
       repo.update({ qitemId: "qitem-receipt-a", actorSession: LEAD, state: "pending", reopen: true, transitionNote: "Recheck answer" });
       await lateAnswer("qitem-receipt-b");
       const subscriptions = bus.subscriberCount;
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
       try {
         let received = false;
         const waiting = next("call-one", [], 50).then(result => { received = true; return result; });
@@ -239,7 +240,7 @@ describe("bounded rig_queue_show over HTTP", () => {
       await question("qitem-erasure-wake-b", 1, "call-one", false);
       await lateAnswer("qitem-erasure-wake-b");
       const subscriptions = bus.subscriberCount;
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
       try {
         let received = false;
         const waiting = next("call-one", [], 50).then(result => { received = true; return result; });
@@ -722,7 +723,7 @@ describe("bounded rig_queue_show over HTTP", () => {
       await question("qitem-call-a", 0);
       await question("qitem-call-b", 1);
       const subscriptions = bus.subscriberCount;
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
       try {
         let received = false;
         const waiting = next("call-one", [], 50).then(result => { received = true; return result; });
