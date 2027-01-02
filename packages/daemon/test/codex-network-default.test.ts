@@ -33,6 +33,18 @@ describe("#275 decideCodexNetworkDefault", () => {
     expect(decideCodexNetworkDefault(configRead(), NO_REQUIREMENTS)).toEqual({ apply: true });
   });
 
+  it("applies when allowLocal true is the only managed requirement", () => {
+    expect(decideCodexNetworkDefault(configRead(), { requirements: { allowLocal: true } })).toEqual({ apply: true });
+  });
+
+  it.each([
+    { allowLocal: true, network: { allowed: false } },
+    { network: { allowed: false }, allowLocal: true },
+  ])("allowLocal true does not hide a real managed network restriction: %j", requirements => {
+    expect(decideCodexNetworkDefault(configRead(), { requirements }))
+      .toEqual({ apply: false, reason: "a managed requirement (network) may restrict network access" });
+  });
+
   it("applies when only another sandbox_workspace_write field is set and network_access is Codex's default", () => {
     const read = configRead({
       config: { sandbox_workspace_write: { ...DEFAULT_FALSE, writable_roots: ["/data"] } },
@@ -45,6 +57,23 @@ describe("#275 decideCodexNetworkDefault", () => {
     const read = configRead();
     read.layers.push({ name: { type: "project", dotCodexFolder: "/repo/.codex" }, version: "sha256:p", disabledReason: "/repo is marked as untrusted" } as never);
     expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS)).toEqual({ apply: true });
+  });
+
+  it("applies when config.toml names default_permissions without a network-off setting: -s workspace-write takes precedence", () => {
+    const read = configRead({
+      config: { default_permissions: "dev", permissions: { dev: { filesystem: { ":workspace_roots": "write" } } } },
+      origins: { default_permissions: USER_FILE },
+    });
+    expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS)).toEqual({ apply: true });
+  });
+
+  it("respects network.enabled = false in the default_permissions profile", () => {
+    const read = configRead({
+      config: { default_permissions: "dev", permissions: { dev: { network: { enabled: false } } } },
+      origins: { default_permissions: USER_FILE },
+    });
+    expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS))
+      .toEqual({ apply: false, reason: "the default_permissions profile turns network off" });
   });
 
   it.each([
@@ -70,7 +99,6 @@ describe("#275 decideCodexNetworkDefault", () => {
     ["a higher layer replaced the sandbox", { config: { sandbox_mode: "read-only" }, origins: { sandbox_mode: { name: { type: "legacyManagedConfigTomlFromMdm" } } } }],
     ["the sandbox came from a file, not the launch flag", { origins: { sandbox_mode: USER_FILE } }],
     ["a configuration profile is selected", { config: { profile: "work" } }],
-    ["a permission profile is selected", { config: { default_permissions: "locked" } }],
     ["the whole sandbox_workspace_write table has an origin", { origins: { sandbox_workspace_write: USER_FILE } }],
   ])("adds nothing when %s", (_label, over) => {
     expect(decideCodexNetworkDefault(configRead(over), NO_REQUIREMENTS)).toMatchObject({ apply: false });
@@ -83,6 +111,8 @@ describe("#275 decideCodexNetworkDefault", () => {
     ["a default permission profile", { defaultPermissions: "locked" }],
     ["feature requirements", { featureRequirements: { anything: false } }],
     ["a requirement this version does not know", { somethingNew: true }],
+    ["local execution refused", { allowLocal: false }],
+    ["an unknown allowLocal value", { allowLocal: "true" }],
   ])("adds nothing under managed %s", (_label, requirements) => {
     expect(decideCodexNetworkDefault(configRead(), { requirements })).toMatchObject({ apply: false });
   });
@@ -188,7 +218,7 @@ describe("#275 every Codex launch site adds the override only when the reader ap
       await declined.run();
 
       expect(baseline.commands()).toHaveLength(1);
-      const launchDefaults = " -s workspace-write '-c' 'check_for_update_on_startup=false'";
+      const launchDefaults = " -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"'";
       expect(baseline.commands()[0]).toContain(launchDefaults);
       expect(applied.commands()).toEqual([
         baseline.commands()[0]!.replace(launchDefaults, `${launchDefaults} -c 'sandbox_workspace_write.network_access=true'`),

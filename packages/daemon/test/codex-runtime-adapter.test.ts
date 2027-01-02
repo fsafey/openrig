@@ -60,7 +60,9 @@ function mockFs(files?: Record<string, string>): CodexAdapterFsOps {
   const store: Record<string, string> = { ...files };
   return {
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
+    readBytes: (p: string) => { if (p in store) return Buffer.from(store[p]!); throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
+    copyFile: (from: string, to: string) => { if (!(from in store)) throw new Error(`Not found: ${from}`); store[to] = store[from]!; },
     exists: (p: string) => p in store,
     mkdirp: () => {},
     listFiles: (dir: string) => Object.keys(store).filter((k) => k.startsWith(dir + "/")).map((k) => k.slice(dir.length + 1)),
@@ -110,7 +112,7 @@ function expectedFreshLaunchCommand(options: { cwd?: string; model?: string; eff
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}${effortArg}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}${effortArg}`;
 }
 
 // A resume and a fork add the same git metadata dir as the fresh launch, after the conversation id (`gitCwd` null: none,
@@ -123,14 +125,14 @@ function expectedResumeCommand(token = "sess-456", queueRoot: string | null = te
   const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
   const modelArg = model ? ` -m ${quote(model)}` : "";
   const effortArg = effort ? ` -c ${quote(`model_reasoning_effort="${effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
 function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null; gitCwd?: string | null; cwd?: string } = {}): string {
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)} -C ${quote(options.cwd ?? "/project")}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)} -C ${quote(options.cwd ?? "/project")}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
 }
 
 function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: string; model?: string; queueRoot?: string | null } = {}): string {
@@ -581,6 +583,42 @@ describe("Codex runtime adapter", () => {
 
     expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "echo hello");
     expect(tmux.sendKeys).toHaveBeenCalledWith("r01-qa", ["Enter"]);
+  });
+
+  // The startup check runs before each file Codex types: a file it holds gets neither its text nor its Enter.
+  it("awaits the startup check before each send_text file, and types nothing for a file it holds", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/first.md": "first", "/rig/second.md": "second" }), sleep: async () => {} });
+    const file = (name: string): ResolvedStartupFile => ({ path: name, absolutePath: `/rig/${name}`, ownerRoot: "/rig",
+      deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] });
+    const beforeTyping = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("held: the agent exited"));
+
+    const result = await adapter.deliverStartup([file("first.md"), file("second.md")], makeBinding(), undefined, beforeTyping);
+
+    expect(beforeTyping).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "first");
+    expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
+  });
+
+  // The same check runs before a file goes through the orchestrator's interactive send (native Windows).
+  it("awaits the startup check before handing a send_text file to the interactive send, and hands on nothing it holds", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/first.md": "first", "/rig/second.md": "second" }), sleep: async () => {} });
+    const file = (name: string): ResolvedStartupFile => ({ path: name, absolutePath: `/rig/${name}`, ownerRoot: "/rig",
+      deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] });
+    const calls: string[] = [];
+    const beforeTyping = vi.fn<() => Promise<void>>()
+      .mockImplementationOnce(async () => { calls.push("check"); })
+      .mockImplementationOnce(async () => { calls.push("check"); throw new Error("held: the agent exited"); });
+    const sendInteractiveText = vi.fn<(text: string) => Promise<void>>(async (text) => { calls.push(`send ${text}`); });
+
+    const result = await adapter.deliverStartup([file("first.md"), file("second.md")], makeBinding(), sendInteractiveText, beforeTyping);
+
+    expect(calls).toEqual(["check", "send first", "check"]);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
   });
 
   // OPR.0.3.3.16 - a >100KB send_text startup pack must still travel through the
@@ -1935,6 +1973,32 @@ if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[profiles.fle
     ]);
   });
 
+  // #4895: a 22-column pane cuts the footer to its model field. The first capture isn't enough on its own, so the
+  // resume check verifies the Codex process, reads the screen again with that proof, and joins the resumed process.
+  it.each(["sh", "codex"])("launchHarness resumes a verified Codex whose footer is cut at narrow width, pane command %s", async (paneCommand) => {
+    const narrowCapture = [
+      "──────────────────────",
+      "› Ask Codex to do any",
+      "──────────────────────",
+      "  GPT-6.2-Sol medium …",
+      "  ← for agents",
+    ].join("\n");
+    const tmux = mockTmux({
+      getPanePid: vi.fn(async () => 901),
+      getPaneCommand: vi.fn(async () => paneCommand),
+      capturePaneScreen: vi.fn(async () => narrowCapture),
+    });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      listProcesses: () => [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex resume sess-456", argv: ["codex", "resume", "sess-456"] }],
+      readResumeEvidence: () => ({ threadId: "sess-456" }),
+    });
+
+    const result = await adapter.launchHarness(makeBinding(), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+
+    expect(result).toEqual({ ok: true, resumeToken: "sess-456", resumeType: "codex_id", appliedLaunch: CODEX_FLOOR_EFFECT,
+      resumedProcess: { pid: 901, startedAt: "Sat Jan  1 12:00:00 2000" } });
+  });
+
   // 0.5.2-07 A2-3 CONTRACT FLIP: this test previously asserted resume DROPPED the model
   // (`.not.toContain("-m")`) — a pure characterization of the 51-07-A1-era increment-reasoning bug
   // (fresh threaded -m, resume/fork did not), with no reason it should. That is the exact class this
@@ -2926,6 +2990,8 @@ if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[profiles.fle
       tmux: mockTmux(),
       fsOps: {
         readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+        readBytes: (p: string) => fs.readFileSync(p),
+        copyFile: (from: string, to: string) => fs.copyFileSync(from, to),
         writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
         exists: (p: string) => fs.existsSync(p),
         mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
@@ -3824,6 +3890,7 @@ describe("CodexRuntimeAdapter launch_wrapper", () => {
       nodeId: "n1",
       generation: "gen-2",
       runtime: "codex",
+      prereviewWindowSeconds: 0,
       launchWrapper: wrapper,
     });
     expect("launchShell" in (commandCalls[0]!.target as Record<string, unknown>)).toBe(false);
@@ -3858,6 +3925,7 @@ describe("CodexRuntimeAdapter launch_wrapper", () => {
       nodeId: "n1",
       generation: "gen-2",
       runtime: "codex",
+      prereviewWindowSeconds: 0,
       launchWrapper: wrapper,
       launchShell: "/bin/bash",
     });

@@ -38,15 +38,23 @@ export function checkDependencyRoot(repoRoot, { log = console.log } = {}) {
     fail(`cannot read package-lock.json: ${error?.message ?? error}`);
   }
   const entries = Object.entries(lock?.packages ?? {})
-    .filter(([path]) => path.startsWith("node_modules/@openrig/"))
+    .filter(([path]) => /^node_modules\/@openrig\/[^/]+$/.test(path))
     .sort(([a], [b]) => a.localeCompare(b));
   if (entries.length === 0) fail("zero scoped @openrig links were derived from package-lock.json");
 
   const packagesRoot = realpathSync(join(root, "packages"));
+  const workspaces = new Set((lock.packages[""]?.workspaces ?? []).map(path => lock.packages[path]?.name));
   const pairs = [];
   const failures = [];
   for (const [linkPath, metadata] of entries) {
     const name = linkPath.slice("node_modules/".length);
+    // Studio now ships registry packages alongside workspace links in the same scope.
+    // Keep those installs local too. A declared workspace must still be a link.
+    if (!workspaces.has(name) && !metadata?.link && metadata?.resolved?.startsWith("https://registry.npmjs.org/") && metadata.integrity) {
+      const path = join(root, linkPath);
+      if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) failures.push(name + " must be installed in this worktree");
+      continue;
+    }
     if (metadata?.link !== true || typeof metadata.resolved !== "string" || metadata.resolved.trim() === "") {
       log(`[gate-hermeticity] ${name} actual=<unchecked> expected=<missing lock-derived target>`);
       failures.push(`${name} has no lock-derived workspace target`);
@@ -84,5 +92,6 @@ export function checkDependencyRoot(repoRoot, { log = console.log } = {}) {
   }
 
   if (failures.length > 0) fail(failures.join("; "));
+  if (!pairs.length) fail("zero scoped @openrig links were derived from package-lock.json");
   return { checked: pairs.length, pairs };
 }

@@ -26,7 +26,7 @@ function fixture(manualPrepWaitMs:number|null=1000,guardDb?:Database.Database){
  const tmux={probeSession:vi.fn(async()=>({state:'present'})),sendText:vi.fn(async(_:string,text:string)=>{writes.push(text);return{ok:true};}),sendKeys:vi.fn(async(_:string,k:string[])=>{keys.push(k);return{ok:true};})};
  const guard=new SeatDeliveryGuard(db,()=>({nodeId:'node-one',session:seat,pane:'%1',occupant:generation}));
  Object.assign(tmux,{deliveryGuard:guard});
- const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:{} as any,tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),waitForIdlePollMs:5});
+ const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:{} as any,tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),monotonicNow:()=>clock,waitForIdlePollMs:5});
  (transport as any).getSessionMeta=()=>({runtime:'claude-code',attachmentType:'tmux',nodeId:'node-one',pane:'%1',occupant:generation,resumeToken:'native-one'});
  (transport as any).claudeDeliveryObservation=async()=>({state:'unknown',detail:'injected process observation'});
  (transport as any).classifySendReadiness=async()=>({state:activity,reason:'fixture',evidenceSource:'fixture'});
@@ -532,7 +532,7 @@ it('registered cwd: automatic monitor forwards the launch workspace and isolates
  const f=fixture();const cwd=join(f.home,'code repo');mkdirSync(cwd);
  const usage={availability:'known',fresh:true,usedPercentage:90};
  const db={prepare:()=>({all:()=>[{node_id:'node-one',session_id:1,session_name:seat,runtime:'claude-code',cwd,startup_status:'ready'}]})};
- const store={readAndNormalize:()=>usage,persist:()=>{}};
+ const store={readAndNormalize:()=>usage,persist:(_node: unknown, accepted: unknown)=>accepted};
  const monitor=new ContextMonitor(db as any,store as any,undefined,f.e);
  await monitor.pollOnce();
  const a=f.e.getPreparationState(seat)!;
@@ -979,7 +979,7 @@ for(const fresh of [false,null,"below","high"] as const)it(`an armed completed m
  f.advance(AUTO_PREP_WAIT_MS_DEFAULT+1);f.activity('running');
  const row={node_id:'node-one',session_id:1,session_name:seat,runtime:'claude-code',cwd:null,startup_status:'ready'};
  const db={prepare:()=>({all:()=>[row]})};
- const store={readAndNormalize:()=>fresh===null?null:{availability:'known',fresh:typeof fresh==='string',usedPercentage:fresh==='below'?20:90},persist:()=>{}};
+ const store={readAndNormalize:()=>fresh===null?null:{availability:'known',fresh:typeof fresh==='string',usedPercentage:fresh==='below'?20:90},persist:(_node: unknown, accepted: unknown)=>accepted};
  const monitor=new ContextMonitor(db as any,store as any,undefined,f.e);
  const beforeBusyPoll=f.clock();
  await monitor.pollOnce();expect(compacts(f)).toHaveLength(0);

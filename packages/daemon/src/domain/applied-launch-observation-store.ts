@@ -13,6 +13,10 @@ function parseAppliedAutoMode(json: string): AppliedClaudeAutoMode | undefined {
   try { return JSON.parse(json) as AppliedClaudeAutoMode; } catch { return undefined; }
 }
 
+function parseAppliedDeny(json: string): import("./claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting | undefined {
+  try { const value = JSON.parse(json); return value === null || typeof value === "boolean" || value?.unknown === "settings_file" ? value : undefined; } catch { return undefined; }
+}
+
 function parseStatusLineDecision(json: string | null | undefined): StatusLineDecision | undefined {
   try {
     const value = JSON.parse(json ?? "null");
@@ -41,15 +45,20 @@ interface ObservationRow {
   reason: string | null;
   approval_policy: CodexObservedApprovalPolicy | null;
   daemon_opt_out?: number | null;
+  network_override?: number | null;
+  codex_version?: string | null;
   claude_auto_mode_json?: string | null;
+  claude_deny_instead_of_prompting_json?: string | null;
   observed_at: string;
   status_line_decision_json?: string | null;
+  claude_notes_folder?: string | null;
 }
 
 function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObservation {
   const statusLineDecision = parseStatusLineDecision(row.status_line_decision_json);
   return {
     ...(statusLineDecision ? { statusLineDecision } : {}),
+    ...(row.claude_notes_folder ? { claudeNotesFolder: row.claude_notes_folder } : {}),
     generationUuid: row.generation_uuid,
     runtime: row.runtime,
     axis: row.axis as AppliedLaunchAxis,
@@ -58,7 +67,10 @@ function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObserva
     ...(row.reason ? { reason: row.reason } : {}),
     ...(row.approval_policy ? { approvalPolicy: row.approval_policy } : {}),
     ...(row.daemon_opt_out === 0 || row.daemon_opt_out === 1 ? { daemonOptOut: row.daemon_opt_out === 1 } : {}),
+    ...(row.network_override === 0 || row.network_override === 1 ? { networkOverride: row.network_override === 1 } : {}),
+    ...(row.codex_version ? { codexVersion: row.codex_version } : {}),
     ...(row.claude_auto_mode_json != null ? { claudeAutoMode: parseAppliedAutoMode(row.claude_auto_mode_json) } : {}),
+    ...(row.claude_deny_instead_of_prompting_json != null ? { claudeDenyInsteadOfPrompting: parseAppliedDeny(row.claude_deny_instead_of_prompting_json) } : {}),
     observedAt: row.observed_at,
   };
 }
@@ -72,11 +84,18 @@ function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObserva
 export class AppliedLaunchObservationStore {
   constructor(private readonly db: Database.Database) {}
 
-  /** An in-place restart changes only this choice, and cannot create an observation or update a successor. */
-  updateCurrentStatusLineDecision(nodeId: string, generationUuid: string, decision: StatusLineDecision | null): boolean {
+  /** A dispatched in-place restart changes only these settings facts, never a successor's observation. */
+  updateCurrentClaudeSettings(nodeId: string, generationUuid: string, settings: {
+    statusLineDecision?: StatusLineDecision | null; claudeNotesFolder?: string | null;
+  }): boolean {
     try {
+      const notes = this.hasNotesFolderColumn() && settings.claudeNotesFolder !== undefined;
+      const statusLine = settings.statusLineDecision !== undefined;
+      if (!notes && !statusLine) return false;
       return this.db.prepare(`
-        UPDATE applied_launch_observations SET status_line_decision_json = ?
+        UPDATE applied_launch_observations SET ${[
+          ...(statusLine ? ["status_line_decision_json = ?"] : []), ...(notes ? ["claude_notes_folder = ?"] : []),
+        ].join(", ")}
          WHERE generation_uuid = ?
            AND generation_uuid = (
              SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1
@@ -84,10 +103,25 @@ export class AppliedLaunchObservationStore {
            AND NOT EXISTS (
              SELECT 1 FROM applied_launch_observation_invalidations WHERE generation_uuid = ?
            )
-      `).run(decision ? JSON.stringify(decision) : null, generationUuid, nodeId, generationUuid).changes > 0;
+      `).run(...(statusLine ? [settings.statusLineDecision ? JSON.stringify(settings.statusLineDecision) : null] : []),
+        ...(notes ? [settings.claudeNotesFolder ?? null] : []), generationUuid, nodeId, generationUuid).changes > 0;
     } catch {
       return false;
     }
+  }
+
+  /** A dispatched restart can recover a missing current observation, but never a successor or an invalidated one. */
+  updateCurrentPermissionObservation(nodeId: string, generationUuid: string, observation: AppliedLaunchObservation): boolean {
+    try {
+      return this.db.transaction(() => {
+        const current = this.db.prepare(`
+          SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1
+        `).get(nodeId) as { generation_uuid: string } | undefined;
+        if (current?.generation_uuid !== generationUuid) return false;
+        const prior = this.readCurrent(nodeId);
+        return this.recordGeneration(generationUuid, { ...prior, ...observation });
+      })();
+    } catch { return false; }
   }
 
   recordGeneration(generationUuid: string, observation: AppliedLaunchObservation): boolean {
@@ -114,11 +148,14 @@ export class AppliedLaunchObservationStore {
   /** Writes the permission observation. Where the column exists it resets the auto mode block to unknown (NULL). */
   private upsert(generationUuid: string, observation: AppliedLaunchObservation, autoModeColumn: boolean): boolean {
     const statusLineColumn = this.hasStatusLineDecisionColumn();
+    const resumeFactColumns = this.hasCodexResumeFactColumns();
+    const denyColumn = (this.db.prepare("PRAGMA table_info(applied_launch_observations)").all() as { name: string }[]).some(c => c.name === "claude_deny_instead_of_prompting_json");
+    const notesColumn = this.hasNotesFolderColumn();
     return this.db.prepare(`
       INSERT INTO applied_launch_observations (
-        generation_uuid, runtime, axis, observation_state, value, reason, approval_policy, daemon_opt_out, observed_at${statusLineColumn ? ", status_line_decision_json" : ""}
+        generation_uuid, runtime, axis, observation_state, value, reason, approval_policy, daemon_opt_out, observed_at${denyColumn ? ", claude_deny_instead_of_prompting_json" : ""}${statusLineColumn ? ", status_line_decision_json" : ""}${resumeFactColumns ? ", network_override, codex_version" : ""}${notesColumn ? ", claude_notes_folder" : ""}
       )
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')${statusLineColumn ? ", ?" : ""}
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')${denyColumn ? ", ?" : ""}${statusLineColumn ? ", ?" : ""}${resumeFactColumns ? ", ?, ?" : ""}${notesColumn ? ", ?" : ""}
        WHERE NOT EXISTS (
          SELECT 1
            FROM applied_launch_observation_invalidations
@@ -131,8 +168,10 @@ export class AppliedLaunchObservationStore {
         value = excluded.value,
         reason = excluded.reason,
         approval_policy = excluded.approval_policy,
-        daemon_opt_out = excluded.daemon_opt_out,${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}
+        daemon_opt_out = excluded.daemon_opt_out,${denyColumn ? "\n        claude_deny_instead_of_prompting_json = excluded.claude_deny_instead_of_prompting_json," : ""}${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}
         ${statusLineColumn ? "status_line_decision_json = excluded.status_line_decision_json," : ""}
+        ${notesColumn ? "claude_notes_folder = excluded.claude_notes_folder," : ""}
+        ${resumeFactColumns ? "network_override = excluded.network_override, codex_version = excluded.codex_version," : ""}
         observed_at = excluded.observed_at
     `).run(
       generationUuid,
@@ -143,9 +182,28 @@ export class AppliedLaunchObservationStore {
       observation.reason ?? null,
       observation.approvalPolicy ?? null,
       observation.daemonOptOut === undefined ? null : observation.daemonOptOut ? 1 : 0,
+      ...(denyColumn ? [observation.claudeDenyInsteadOfPrompting === undefined ? null : JSON.stringify(observation.claudeDenyInsteadOfPrompting)] : []),
       ...(statusLineColumn ? [observation.statusLineDecision ? JSON.stringify(observation.statusLineDecision) : null] : []),
+      ...(resumeFactColumns
+        ? [observation.networkOverride === undefined ? null : observation.networkOverride ? 1 : 0, observation.codexVersion ?? null]
+        : []),
+      ...(notesColumn ? [observation.claudeNotesFolder ?? null] : []),
       generationUuid,
     ).changes > 0;
+  }
+
+  private codexResumeFactColumns: boolean | undefined;
+  private notesFolderColumn: boolean | undefined;
+  private hasNotesFolderColumn(): boolean {
+    this.notesFolderColumn ??= (this.db.prepare("PRAGMA table_info(applied_launch_observations)").all() as { name: string }[])
+      .some(column => column.name === "claude_notes_folder");
+    return this.notesFolderColumn;
+  }
+  /** Databases without migration 237 have neither column; they still record the other launch facts. */
+  private hasCodexResumeFactColumns(): boolean {
+    this.codexResumeFactColumns ??= (this.db.prepare("PRAGMA table_info(applied_launch_observations)").all() as { name: string }[])
+      .some(column => column.name === "codex_version");
+    return this.codexResumeFactColumns;
   }
 
   private statusLineDecisionColumn: boolean | undefined;

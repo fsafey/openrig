@@ -8,15 +8,13 @@ import { HealthDiagnosisService } from "../src/domain/health-diagnosis.js";
 import { HealthProjectionService, type HealthDetectorObservation } from "../src/domain/health-detectors.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { adaptQueueTransitionEvidence, boundHealthEvidence, deriveHealthSourceFreshness } from "../src/domain/health-projection.js";
 import { HealthCheckpointSource, type HealthCheckpoint } from "../src/domain/health-checkpoints.js";
 import { Hono } from "hono";
 import { healthDiagnosisRoutes } from "../src/routes/health-diagnosis.js";
 import { healthAuthority } from "../src/domain/health-context.js";
 import { healthRoutes } from "../src/routes/health.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { vi.useRealTimers(); cleanup.splice(0).reverse().forEach((f) => f()); });
@@ -24,9 +22,8 @@ afterEach(() => { vi.useRealTimers(); cleanup.splice(0).reverse().forEach((f) =>
 function setup() {
   const home = mkdtempSync(join(tmpdir(), "health-diagnosis-"));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-  const db = createDb();
   // Receipt tests need migration 076; the shared "full" fixture intentionally omits it.
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   cleanup.push(() => db.close());
   const queue = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => ({ ok: true, entities: [
     { entityId: "operator", class: "human", displayName: "Fixture operator", address: "operator@external", connectorBindings: [{ kind: "slack", connectorRef: "fixture", secretsRef: "fixture", role: "primary" }], prefs: { deliveryClass: "A" } },
@@ -341,6 +338,21 @@ it("human escalation requires both an admitted agent disposition and ready deliv
   expect(service.show(id).humanDelivery?.outcome).toBe("transport-failed");
   t.queue.update({ qitemId: first.qitemId, actorSession: "connector@fixture", transitionNote: `slack-owner-notification-posted notification_key=${key} message_ts=fixture-1` });
   expect(service.show(id).humanDelivery?.outcome).toBe("posted");
+});
+
+it("a human escalation is not sent when the disposition stops admitting it while delivery readiness is read", async () => {
+  const t = setup(); const p = t.policy.read().policy;
+  t.policy.apply({ ...p, diagnosis: { ...p.diagnosis, enabled: true, owner: "owner@rig" }, human: { address: "operator@external", conditions: ["established pathology"] } }, "actor@rig");
+  const id = (await t.service.evaluate("actor@rig", true)).actions[0]!.qitemId;
+  const disposition = (verdict: string) => ({ verdict, causalStart: "fixture:initial-reminder", steering: "Retire stale directive at next boundary", uncertainty: "Fixture evidence only", evidenceRefs: ["fixture:stale-conductor"] });
+  let service: HealthDiagnosisService;
+  // The owner revises the verdict while the readiness read is in flight.
+  const readiness = vi.fn(async () => { service.dispose(id, "owner@rig", disposition("insufficient evidence")); return { ready: true, reason: "fixture readiness" }; });
+  service = new HealthDiagnosisService({ queue: t.queue, projection: t.projection, policy: t.policy, authority: () => [], humanReadiness: readiness });
+  service.dispose(id, "owner@rig", disposition("established pathology"));
+  await expect(service.notify(id, "owner@rig")).rejects.toThrow("policy");
+  expect(readiness).toHaveBeenCalledTimes(1);
+  expect(t.queue.list({ limit: 100 })).toHaveLength(1);
 });
 
 it("automatically evaluates enabled policy, never sends a human notification, and stops cleanly", async () => {

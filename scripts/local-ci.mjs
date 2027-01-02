@@ -101,16 +101,21 @@ export function localStages(root, scratch, dockerHost, preparePs = prepareLocalP
   const suiteEnv = { HOME: join(suite, 'home'), PATH: path, TMPDIR: suite, TMUX_TMPDIR: suite, OPENRIG_CI_PS_COPY_SHA256: ps.sha256, OPENRIG_CI_PS_PROVENANCE: JSON.stringify(ps), CI: 'true', TERM: 'xterm-256color' };
   const profile = '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))(allow network-outbound (subpath (param "IPC_ROOT")))';
   const command = (name, argv, extra = {}) => ({ name, argv, env, ...extra });
-  const test = (name, args) => command(name, ['/usr/bin/sandbox-exec', '-D', `IPC_ROOT=${suite}`, '-p', profile, '/bin/bash', '-c',
-    'set -euo pipefail; node scripts/ci-macos-process-probe.mjs; export PATH="$TMPDIR/bin:$PATH"; exec "$@"', 'local-ci', 'npm', ...args], { env: suiteEnv });
+  const test = (name, args, testEnv = suiteEnv) => command(name, ['/usr/bin/sandbox-exec', '-D', `IPC_ROOT=${suite}`, '-p', profile, '/bin/bash', '-c',
+    'set -euo pipefail; node scripts/ci-macos-process-probe.mjs; export PATH="$TMPDIR/bin:$PATH"; exec "$@"', 'local-ci', 'npm', ...args], { env: testEnv });
   return [
+    // A computed merge base would also pass after losing upstream ancestry through a squash.
+    command('fork-sync', ['node', 'scripts/fork-sync.mjs', 'verify', '--target', readFileSync(new URL('./fork-upstream.txt', import.meta.url), 'utf8').trim()]),
     command('install', ['npm', 'ci'], { after: () => checkDependencyRoot(root) }),
     command('build', ['npm', 'run', 'build']),
     command('lint', ['npm', 'run', 'lint']),
     command('repo-tests', ['npm', 'run', 'test:repo']),
-    ...['daemon', 'cli', 'tui', 'ui'].map(pkg => test(`test-${pkg}`, ['run', 'test', '-w', `packages/${pkg}`])),
+    ...['daemon', 'cli', 'tui', 'ui', 'work-rules'].map(pkg => test(`test-${pkg}`, ['run', 'test', '-w', `packages/${pkg}`])),
+    // Chrome needs its own process sandbox. Its two files run in the required isolated stage below.
+    test('test-studio', ['run', 'test', '-w', 'packages/studio'], { ...suiteEnv, STUDIO_UI_NO_BROWSER: '1' }),
     ...['cli', 'daemon', 'tui'].map(pkg => command(`pack-${pkg}`, ['npm', 'pack', '--dry-run', '--ignore-scripts', '--json', '-w', `packages/${pkg}`])),
     command('installed-scenarios', ['bash', 'scripts/run-pr-scenarios.sh', '--local'], { env: { ...env, DOCKER_HOST: dockerHost } }),
+    command('studio-browser', ['bash', 'scripts/local-studio-browser.sh'], { env: { ...env, DOCKER_HOST: dockerHost } }),
   ];
 }
 
@@ -130,7 +135,8 @@ async function main() {
   const root = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'));
   await withLocalCiLane(() => {
     // Use /private/tmp on macOS so sandbox socket paths have no /tmp symlink alias.
-    const scratch = realpathSync(mkdtempSync('/private/tmp/openrig-local-ci-'));
+    // Leave room for worker subdirectories and relative Unix socket paths (104 bytes on macOS).
+    const scratch = realpathSync(mkdtempSync('/private/tmp/oc-'));
     try {
       const receipt = qualify({ root, stages: () => localStages(root, scratch, process.env.DOCKER_HOST), validate: () => {
         checkExistingDependencies(root);

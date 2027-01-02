@@ -30,6 +30,22 @@ async function readStdin() {
   });
 }
 
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
 function parseJson(value) {
   try {
     const parsed = JSON.parse(value || "{}");
@@ -53,6 +69,14 @@ function firstString(...values) {
 // its hook commands, and also the LSP, status line and MCP processes it starts. Neither Codex nor OpenRig sets it, so
 // it's evidence that a Claude Code process ran this, not proof. Only whether it is set is sent.
 // A Claude permission request's report keeps its fixed field list (below).
+// Claude Code's own permission_mode on the hook ("default" is the mode Claude labels Manual), so the daemon can say which
+// mode a seat actually runs in rather than what its launch asked for. Only a known mode name leaves the relay.
+const CLAUDE_PERMISSION_MODES = new Set(["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
+function permissionModeField(runtime, providerPayload) {
+  const mode = runtime === "claude-code" ? providerPayload.permission_mode : undefined;
+  return typeof mode === "string" && CLAUDE_PERMISSION_MODES.has(mode) ? { permissionMode: mode } : {};
+}
+
 function conversationFields(providerPayload, env) {
   const sessionId = firstString(providerPayload.session_id, providerPayload.sessionId);
   const transcriptPathPresent = Object.prototype.hasOwnProperty.call(providerPayload, "transcript_path");
@@ -204,8 +228,10 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
     hookEvent,
     subtype,
     // Claude's main session omits agent_id; subagents and in-process teammates carry it.
-    // Keep that distinction for permission completion, without forwarding tool inputs/results.
-    ...(runtime === "claude-code" && (hookEvent === "Notification" || hookEvent === "PostToolBatch")
+    // Keep that distinction for permission completion, without forwarding tool inputs/results, and for a SessionStart: a
+    // sub-agent's compaction runs the seat's hooks too, and it isn't the seat's compaction (the daemon's count and its
+    // "compacted on its own" check skip it; #5694 does the same for PreCompact).
+    ...(runtime === "claude-code" && (hookEvent === "Notification" || hookEvent === "PostToolBatch" || hookEvent === "SessionStart")
       && (providerPayload.agent_id == null || firstString(providerPayload.agent_id))
       ? { hookAgentId: firstString(providerPayload.agent_id) } : {}),
     turnId: firstString(providerPayload.turn_id, providerPayload.turnId),
@@ -216,6 +242,7 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
     ...limitResetField(runtime, hookEvent, subtype, providerPayload, now),
     ...conversationFields(providerPayload, env),
     ...remoteControlFields(runtime, env),
+    ...permissionModeField(runtime, providerPayload),
   };
 }
 
@@ -240,7 +267,8 @@ const RESET_EPOCH_RE = /usage limit reached\|(\d{10})\b/i;
 const RESET_IN_LEAD_RE = /\bresets?\s+in\b/i;
 const RESET_IN_RE = /\bresets?\s+in\s+(?:(\d+)\s*(?:d|days?)\b\s*)?(?:(\d+)\s*(?:h|hrs?|hours?)\b\s*)?(?:(\d+)\s*(?:m|mins?|minutes?)\b)?/i;
 // A zone, when the text opens one, must be closed: "4pm (Not/AZone" is truncated, not local time.
-const RESET_AT_RE = /\bresets?\s+(?:at\s+|on\s+)?(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*(\()([^)\n]{0,64})(\))?)?/i;
+// A date may name its year ("resets Jan 4, 2027, 9am (UTC)"): the stated year is the one read.
+const RESET_AT_RE = /\bresets?\s+(?:at\s+|on\s+)?(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*(\()([^)\n]{0,64})(\))?)?/i;
 
 /** The reset instant a Claude usage-limit message states, as an ISO string, or null when it states none
  *  this can read. A wall-clock time without a zone is the seat's local time, which is what Claude renders. */
@@ -267,7 +295,7 @@ function claudeLimitResetAt(text, nowDate) {
 }
 
 function wallClockReset(match, nowMs) {
-  const [, monthName, day, hourText, minuteText, meridiem, zoneOpen, zoneText, zoneClose] = match;
+  const [, monthName, day, yearText, hourText, minuteText, meridiem, zoneOpen, zoneText, zoneClose] = match;
   if (zoneOpen && (!zoneClose || !zoneText.trim())) return null; // a truncated or empty zone: no reset
   const hour12 = Number(hourText);
   const minute = Number(minuteText || 0);
@@ -284,7 +312,7 @@ function wallClockReset(match, nowMs) {
   if (monthName) {
     const month = MONTHS.indexOf(monthName.toLowerCase());
     if (month < 0) return null;
-    for (const year of [today.year, today.year + 1]) {
+    for (const year of yearText ? [Number(yearText)] : [today.year, today.year + 1]) {
       if (!isCalendarDay(year, month, Number(day))) continue; // "Feb 30" names no day; never roll it into March
       const at = toUtc.instant(year, month, Number(day), hour, minute);
       if (Number.isNaN(at)) return null;
@@ -342,12 +370,12 @@ function wallClock(partsAt, offsetAt) {
   };
 }
 
-// OPR.0.4.3.28 B1+B3 — resolve the ingest base URL + token without depending on
+// Resolve the ingest base URL + token without depending on
 // the operator seeding OPENRIG_URL/OPENRIG_ACTIVITY_HOOK_TOKEN into the shell:
 //   1. env OPENRIG_URL / token (unchanged fast path).
-//   2. B1: synthesize the base URL from OPENRIG_HOST + OPENRIG_PORT (both present
+//   2. synthesize the base URL from OPENRIG_HOST + OPENRIG_PORT (both present
 //      in a launched seat's env) when the URL is absent.
-//   3. B3: file-discovery — read {baseUrl, token} from
+//   3. file discovery — read {baseUrl, token} from
 //      OPENRIG_HOME/activity-endpoint.json (default ~/.openrig) for reconcile /
 //      restored seats whose frozen process env lacks the activity vars. The
 //      daemon writes this file at startup. Identity (session/node/runtime) still
@@ -370,7 +398,7 @@ function resolveEndpoint(env = process.env) {
       const fs = require("node:fs");
       const path = require("node:path");
       const os = require("node:os");
-      const home = firstString(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
+      const home = openrigHomeOf(env);
       const parsed = JSON.parse(fs.readFileSync(path.join(home, "activity-endpoint.json"), "utf8"));
       if (!baseUrl && typeof parsed.baseUrl === "string" && parsed.baseUrl.length > 0) baseUrl = parsed.baseUrl;
       if (!token && typeof parsed.token === "string" && parsed.token.length > 0) token = parsed.token;

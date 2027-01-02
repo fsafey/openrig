@@ -1,9 +1,14 @@
+import { buildSessionIdentityAction } from "./session-identity-action.js";
+import { seatStorageKey } from "./seat-storage-key.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { reconcileAppOwnersAtLaunch } from "./seat-skill-apply.js";
+import { appAssignedTo } from "./studio-app-skills.js";
 import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
 import { memberPoolBlock, storedPoolAdvisories } from "./seat-pool-spec.js";
 import nodePath from "node:path";
+import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { effortPrecedence, readSeatEffort } from "./seat-effort.js";
 import type Database from "better-sqlite3";
@@ -25,9 +30,13 @@ import type { LegacyRigSpec as RigSpec, LegacyRigSpecEdge as RigSpecEdge, Instan
 import { resolveLaunchCwd, ProjectCwdError } from "./cwd-resolution.js";
 import type { RecordCreated } from "./operation-correlation.js";
 import { markRigBuilding, unmarkRigBuilding } from "./rigs-being-built.js";
+import { computeLaunchOrder, computePodLaunchOrder } from "./launch-order.js";
 
-// Only these edge kinds constrain launch order
-const LAUNCH_DEPENDENCY_KINDS = new Set(["delegates_to", "spawned_by"]);
+/** Compare installed templates by physical location, keeping absolute spelling for paths not yet present. */
+function rigSpecRoot(path: string): string {
+  try { return realpathSync.native(path); }
+  catch { return nodePath.resolve(path); }
+}
 
 /** Two process-limit values are the same request: none, `{}` and undefined all mean no limit. */
 function sameProcessLimits(a: { tasksMax?: number; memoryMax?: number } | null | undefined,
@@ -107,7 +116,7 @@ export class RigInstantiator {
     // 3. Compute launch order BEFORE materialization (detect cycles early)
     let launchOrder: string[];
     try {
-      launchOrder = this.computeLaunchOrder(spec);
+      launchOrder = computeLaunchOrder(spec.nodes.map((n) => n.id), spec.edges);
     } catch (err) {
       return {
         ok: false,
@@ -116,9 +125,10 @@ export class RigInstantiator {
       };
     }
 
+    const instantiateWarnings: string[] = [];
     // 4. Atomic DB materialization: rig + nodes + edges
     let rigId: string;
-    const nodeIdMap: Record<string, string> = {}; // logicalId -> DB id
+    const nodeIdMap: Record<string, string> = Object.create(null); // logicalId -> DB id; no prototype, so any id is a plain key
     try {
       const txn = this.db.transaction(() => {
         const rig = this.rigRepo.createRig(spec.name);
@@ -128,6 +138,8 @@ export class RigInstantiator {
 
         for (const specNode of spec.nodes) {
           const node = this.rigRepo.addNode(rig.id, specNode.id, {
+            // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+            nativePermissionDefault: true,
             role: specNode.role,
             runtime: specNode.runtime,
             model: specNode.model,
@@ -135,6 +147,7 @@ export class RigInstantiator {
             advisor: specNode.advisor,
             claudePermissions: specNode.claudePermissions,
             claudeAutoMode: specNode.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: specNode.claudeDenyInsteadOfPrompting,
             claudeTokenRef: specNode.claudeTokenRef,
             claudeMcp: specNode.claudeMcp,
             codexPermissions: specNode.codexPermissions,
@@ -150,6 +163,8 @@ export class RigInstantiator {
           });
           nodeIdMap[specNode.id] = node.id;
           opts?.recordCreated?.(rig.id, node.id);
+          const defaultWarning = new NativePermissionStore(this.db).recordNewTeamDefault(node.id);
+          if (defaultWarning) instantiateWarnings.push(defaultWarning);
         }
 
         for (const specEdge of spec.edges) {
@@ -173,7 +188,6 @@ export class RigInstantiator {
     // 5. Launch nodes in topological order
     const nodeResults: { logicalId: string; status: "launched" | "failed"; error?: string }[] = [];
     const launchedSessionNames: string[] = [];
-    const instantiateWarnings: string[] = [];
 
     for (const logicalId of launchOrder) {
       // A spec launch: the member's declared folder is created if it isn't there yet (createCwd).
@@ -193,6 +207,7 @@ export class RigInstantiator {
     const allFailed = nodeResults.every((n) => n.status === "failed");
     if (allFailed && nodeResults.length > 0) {
       const cleanup = async () => {
+        this.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             const stopped = await this.tmuxAdapter.killSession(sessionName);
@@ -257,75 +272,6 @@ export class RigInstantiator {
     };
   }
 
-  private computeLaunchOrder(spec: RigSpec): string[] {
-    const nodes = spec.nodes;
-    const edges = spec.edges;
-
-    const inDegree: Record<string, number> = {};
-    const adjacency: Record<string, string[]> = {};
-
-    for (const node of nodes) {
-      inDegree[node.id] = 0;
-      adjacency[node.id] = [];
-    }
-
-    for (const edge of edges) {
-      if (!LAUNCH_DEPENDENCY_KINDS.has(edge.kind)) continue;
-
-      let from: string;
-      let to: string;
-
-      if (edge.kind === "delegates_to") {
-        from = edge.from;
-        to = edge.to;
-      } else {
-        // spawned_by: target (parent) before source (child)
-        from = edge.to;
-        to = edge.from;
-      }
-
-      if (adjacency[from]) {
-        adjacency[from]!.push(to);
-        inDegree[to] = (inDegree[to] ?? 0) + 1;
-      }
-    }
-
-    // Topological sort with alphabetical tiebreaker
-    const queue = Object.keys(inDegree)
-      .filter((id) => inDegree[id] === 0)
-      .sort();
-
-    const order: string[] = [];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      order.push(current);
-
-      const neighbors = (adjacency[current] ?? []).slice().sort();
-      for (const neighbor of neighbors) {
-        inDegree[neighbor] = (inDegree[neighbor] ?? 1) - 1;
-        if ((inDegree[neighbor] ?? 0) === 0) {
-          // Insert sorted
-          let inserted = false;
-          for (let i = 0; i < queue.length; i++) {
-            if (queue[i]!.localeCompare(neighbor) > 0) {
-              queue.splice(i, 0, neighbor);
-              inserted = true;
-              break;
-            }
-          }
-          if (!inserted) queue.push(neighbor);
-        }
-      }
-    }
-
-    // Cycle detection: if not all nodes reached, there's a cycle
-    if (order.length !== nodes.length) {
-      const missing = nodes.filter((n) => !order.includes(n.id)).map((n) => n.id);
-      throw new Error(`Dependency cycle detected among nodes: ${missing.join(", ")}`);
-    }
-
-    return order;
-  }
 }
 
 // -- Pod-aware instantiator (AgentSpec reboot) --
@@ -359,6 +305,7 @@ import type {
   CompactionStrategy,
   ContinuityPolicyMaterializer,
 } from "./continuity-policy-materializer.js";
+import { DeclaredWatchdogs, type RetiredDeclaredJob } from "./declared-watchdogs.js";
 import { isKeptPluginSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
 import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
 import { carrySeatLaunchAdditions, prepareSeatLaunchAdditions, type SeatLaunchAdditionsCarry } from "./seat-launch-additions.js";
@@ -397,6 +344,8 @@ interface PodInstantiatorDeps {
   claudeActivityAssets?: { relayPath?: string; manifestPath?: string };
   adapters: Record<string, RuntimeAdapter>;
   tmuxAdapter?: TmuxAdapter;
+  /** The process census the stopped-generation check reads before it starts an empty tmux server (tests inject one). */
+  readProcessCensus?: () => Promise<import("./process-table.js").ProcessTableCensus | null>;
   /** PL-016 Item 4: optional agent-image library so AgentSpec
    *  session_source: mode: agent_image entries can resolve to the
    *  image's resume token. Optional — when absent, agent_image session
@@ -417,6 +366,8 @@ interface PodInstantiatorDeps {
   systemWorldResolver?: () => SystemWorldResolution;
   /** S04 — exact-byte catalog projection before a harness starts. Optional
    *  for old tests/embedders; production wires the shared reconciler. */
+  /** An installed Studio app's skills now (studio-app-skills.ts appSkillsOf), for its owner on a launching seat. */
+  appSkills?: import("./seat-skill-apply.js").AppSkillsResolver;
   skillReconciler?: (input: {
     loadout: SkillLoadout;
     runtime: SkillRuntime;
@@ -433,6 +384,9 @@ interface PodInstantiatorDeps {
   /** #3395: arms one model node's seat-pool job on launch and re-apply; returns the launch warning, or null. Not on a
    *  member add or an expansion: a block stored there arms at the next re-apply or daemon start. */
   seatPoolArm?: (nodeId: string) => string | null;
+  /** #4398: the rig's declared watchdogs. A started target's are ensured where its continuity notice is armed, and an
+   *  apply retires the declarations its spec dropped. */
+  declaredWatchdogs?: Pick<DeclaredWatchdogs, "armForNode" | "retireUndeclared" | "restoreRetired">;
 }
 
 export interface MaterializeResult {
@@ -741,6 +695,9 @@ export class PodRigInstantiator {
   ): Promise<MaterializeOutcome> {
     const persistedEvents: Array<ReturnType<EventBus["persistWithinTransaction"]>> = [];
     const nodeResults: Array<{ logicalId: string; status: "materialized" }> = [];
+    if (opts?.targetRigId && rigSpec.watchdogs?.length) {
+      preflightWarnings.push(`watchdogs: ${rigSpec.watchdogs.map((w) => w.id).join(", ")} not applied: adding to an existing rig keeps the rig's own watchdogs; declare them in the rig's spec`);
+    }
 
     // S5b running-name guard (OPR.0.5.4.11) — CREATE branch only: an expansion
     // (targetRigId) adds to an existing rig and never mints a name, so the
@@ -778,7 +735,9 @@ export class PodRigInstantiator {
         // The rig's culture and startup layers, for seats added later (both rig-create sites; an expansion keeps them).
         if (!opts?.targetRigId) this.persistRigStartupLayers(materializedRigId, rigSpec, rigRoot);
         // #80: the rig's seat grouping, read at each seat launch (both pod-aware rig-create sites; an expansion keeps it).
-        if (!opts?.targetRigId && rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(materializedRigId, rigSpec.seatSlice);
+        if (!opts?.targetRigId) this.persistRigSeatSlice(materializedRigId, rigSpec, rigRoot);
+        // #4398: both pod-aware rig-create sites; an expansion keeps the rig's own list.
+        if (!opts?.targetRigId) this.persistRigWatchdogs(materializedRigId, rigSpec);
 
         // OPR.0.4.8.3 Seam B: persist the rig-level permission_policy REF (raw, like role) —
         // this is ONE of TWO rig-persist sites (materializeValidatedSpec + instantiate); missing
@@ -882,6 +841,10 @@ export class PodRigInstantiator {
                   launchPosture: rigProv.launchPosture,
                 });
               }
+            }
+            if (!opts?.targetRigId) {
+              const defaultWarning = new NativePermissionStore(this.deps.db).recordNewTeamDefault(node.id);
+              if (defaultWarning) preflightWarnings.push(defaultWarning);
             }
             nodeResults.push({ logicalId: qualifiedId, status: "materialized" });
             persistedEvents.push(event);
@@ -1040,7 +1003,7 @@ export class PodRigInstantiator {
     const inherited = saved.policy ? { ...saved.policy, ref: saved.policy.nodeRef ?? saved.rigPolicy?.rigRef ?? "none",
       resolvedTarget: saved.policy.resolvedTarget ?? undefined, declaringDir: saved.policy.declaringDir ?? undefined }
       : this.inheritedPermissionPolicy(rigId);
-    const preflight = await preflightValidatedSpec(selected, { rigRoot: source.root,
+    const preflight = await preflightValidatedSpec(selected, { rigRoot: source.root, rigNameOverride: saved.name,
       fsOps: this.deps.fsOps, skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext(),
       inheritedPermissionPolicy: inherited, exec: this.deps.exec, claudeActivityAssets: this.deps.claudeActivityAssets });
     if (!preflight.ready) return failure("preflight_failed", preflight.errors.join("; "));
@@ -1153,7 +1116,7 @@ export class PodRigInstantiator {
     cwdOverride?: string,
     launchOpts?: { keepRecordedAdditions?: boolean; authoredKeepAlive?: boolean; onSessionRegistered?: (sessionId: string) => void },
   ): Promise<LaunchMaterializedOutcome> {
-    const launchOrder = this.computePodLaunchOrder(rigSpec);
+    const launchOrder = computePodLaunchOrder(rigSpec);
     const podWarnings: string[] = [];
     const nodeResults: LaunchMaterializedNodeResult[] = [];
 
@@ -1284,10 +1247,15 @@ export class PodRigInstantiator {
     const podColdStarts = new Set(rig.nodes
       .map((node) => this.deps.rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((saved) => saved.id === podNamespace)?.coldStart)
       .filter((coldStart) => coldStart !== undefined));
+    // The pod's on_demand is its members' default the same way: one stated value is carried, and a member's own flag wins.
+    const podOnDemands = new Set(rig.nodes
+      .map((node) => this.deps.rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((saved) => saved.id === podNamespace)?.onDemand)
+      .filter((onDemand) => onDemand !== undefined));
     const rawSpec: Record<string, unknown> = {
       version: "0.2",
       name: rig.rig.name,
       pods: [{ id: podNamespace, label: pod.label, ...(podColdStarts.size === 1 ? { cold_start: [...podColdStarts][0] } : {}),
+        ...(podOnDemands.size === 1 ? { on_demand: [...podOnDemands][0] } : {}),
         members: [memberFragment], edges: [] }],
       edges: [],
     };
@@ -1411,7 +1379,7 @@ export class PodRigInstantiator {
 
     // A fork's launch additions go only into the seat just validated and created above (OPR.0.7.0.9).
     const launchAdditions = opts?.launchAdditionsFrom && member.runtime === "claude-code"
-      ? carrySeatLaunchAdditions(opts.launchAdditionsFrom, seatSkillPaths({ rigId, logicalId: qualifiedId, runtime: member.runtime }))
+      ? carrySeatLaunchAdditions(opts.launchAdditionsFrom, seatSkillPaths({ rigId, logicalId: qualifiedId, storageKey: this.deps.rigRepo.getRig(rigId)?.nodes.find(n => n.logicalId === qualifiedId)?.seatStorageKey, runtime: member.runtime }))
       : undefined;
 
     // 9. The shared launch effect owns startup projection + delivery +
@@ -1500,7 +1468,7 @@ export class PodRigInstantiator {
     const initialRefusal = eligible();
     if (initialRefusal) return refuse(initialRefusal);
 
-    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
+    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_deny_instead_of_prompting", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
     if (Object.keys(memberFragment).some(key => !retainedFields.has(key))) return refuse("Retry accepts only retained member fields; topology and startup overrides require a separate change.");
     const rawSpec = { version: "0.2", name: rig.rig.name, pods: [{ id: podRow.namespace, label: podRow.label, members: [memberFragment], edges: [] }], edges: [] };
     const validation = PodRigSpecSchema.validate(rawSpec);
@@ -1666,7 +1634,7 @@ export class PodRigInstantiator {
     // restore-target" UX trap on the very next `rig up <builtin>` retry.
     let launchOrder: string[];
     try {
-      launchOrder = this.computePodLaunchOrder(rigSpec);
+      launchOrder = computePodLaunchOrder(rigSpec);
     } catch (err) {
       return { ok: false, code: "cycle_error", message: (err as Error).message };
     }
@@ -1679,7 +1647,7 @@ export class PodRigInstantiator {
     const tmuxProbe = this.deps.tmuxAdapter?.probeSession?.bind(this.deps.tmuxAdapter);
     const priorGenerations = tmuxProbe ? this.deps.rigRepo.findUnarchivedRigsByName(rigSpec.name).map((rig) => rig.id) : [];
     if (priorGenerations.length > 0) {
-      const stopped = await confirmStoppedGenerations(this.db, priorGenerations, tmuxProbe!);
+      const stopped = await confirmStoppedGenerations(this.db, priorGenerations, tmuxProbe!, this.deps.tmuxAdapter?.startServer?.bind(this.deps.tmuxAdapter), this.deps.readProcessCensus);
       if (!stopped.ok) {
         return {
           ok: false,
@@ -1692,7 +1660,12 @@ export class PodRigInstantiator {
       }
       archivedGenerations = stopped.rigIds;
     }
-    const restoreArchived = () => { for (const id of archivedGenerations) this.deps.rigRepo.unarchiveRig(id); };
+    let retiredJobs: RetiredDeclaredJob[] = [];
+    const restoreArchived = () => {
+      for (const id of archivedGenerations) this.deps.rigRepo.unarchiveRig(id);
+      // #4398: the restored rig's declared jobs come back too, with their ids, stops and timing.
+      this.deps.declaredWatchdogs?.restoreRetired(retiredJobs);
+    };
 
     let rigId: string;
     let createdRigId: string | null = null;
@@ -1709,11 +1682,13 @@ export class PodRigInstantiator {
         }
         const rig = this.deps.rigRepo.createRig(rigSpec.name, opts?.installRoot);
         // Grouping must persist with creation, so a missing migration leaves no partial rig.
-        if (rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(rig.id, rigSpec.seatSlice);
+        this.persistRigSeatSlice(rig.id, rigSpec, rigRoot);
+        const retired = this.persistRigWatchdogs(rig.id, rigSpec);
         opts?.recordCreated?.(rig.id);
-        return rig;
+        return { rig, retired };
       });
-      const rig = create();
+      const { rig, retired } = create();
+      retiredJobs = retired;
       rigId = rig.id;
       createdRigId = rig.id;
       const nonInterruptive = opts?.nonInterruptive ?? rigSpec.nonInterruptive;
@@ -1876,6 +1851,8 @@ export class PodRigInstantiator {
         // Create node
         const createUnit = this.db.transaction(() => {
           const node = this.deps.rigRepo.addNode(rigId, qualifiedId, {
+            // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+            nativePermissionDefault: true,
             // OPR.0.4.6.FAC1 (VM-caught): the pod-aware bootstrap
             // instantiate-from-YAML path (`rig up <spec>`) creates agent
             // nodes via this INLINE addNode, NOT createMemberNode — so
@@ -1897,6 +1874,7 @@ export class PodRigInstantiator {
             permissionPolicy: member.permissionPolicy,
             claudePermissions: member.claudePermissions,
             claudeAutoMode: member.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: member.claudeDenyInsteadOfPrompting,
             claudeTokenRef: member.claudeTokenRef,
             claudeMcp: member.claudeMcp,
             codexPermissions: member.codexPermissions,
@@ -1918,6 +1896,7 @@ export class PodRigInstantiator {
             resolvedSpecName: configResult.config.resolvedSpecName,
             resolvedSpecVersion: configResult.config.resolvedSpecVersion,
             resolvedSpecHash: configResult.config.resolvedSpecHash,
+            agentSummary: configResult.config.agentSummary,
             launchRecipe: { version: 1, rigRoot, rigSpec },
           });
           // Guard multi-seat correction (16e853a7): node creation + required provenance
@@ -1929,6 +1908,8 @@ export class PodRigInstantiator {
           const bootstrapAttachment = this.resolveMemberPolicyAttachment(member.permissionPolicy, rigSpec.permissionPolicy, rigRoot);
           if (bootstrapAttachment) this.persistNodePolicyProvenanceStrict(node.id, bootstrapAttachment);
           opts?.recordCreated?.(rigId, node.id);
+          const defaultWarning = new NativePermissionStore(this.deps.db).recordNewTeamDefault(node.id);
+          if (defaultWarning) podInstantiateWarnings.push(defaultWarning);
           return node.id;
         });
         let nodeId: string;
@@ -2015,6 +1996,12 @@ export class PodRigInstantiator {
       opts?.recordRosterComplete?.();
     }
 
+    // #4398: a declaration whose target did not start stays unregistered, and says so; its target's next start registers it.
+    if (this.deps.declaredWatchdogs && rigSpec.watchdogs?.length) {
+      const started = new Set(nodeResults.filter((n) => n.status !== "failed").map((n) => n.logicalId));
+      podInstantiateWarnings.push(...DeclaredWatchdogs.unstartedWarnings(rigSpec.watchdogs, started));
+    }
+
     // OPR.0.3.2.CT (conveyor-trust-minimal-fix):
     // Distinguish recoverable attention_required (e.g., workspace trust
     // gate) from terminal failure. ANY attention_required node means
@@ -2035,6 +2022,7 @@ export class PodRigInstantiator {
     if (allTerminal) {
       let serviceCleanupError: string | undefined;
       const cleanup = async () => {
+        this.deps.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.deps.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             if (this.deps.tmuxAdapter.probeSession) {
@@ -2135,68 +2123,6 @@ export class PodRigInstantiator {
     };
   }
 
-  private computePodLaunchOrder(rigSpec: PodRigSpec): string[] {
-    const LAUNCH_DEP_KINDS = new Set(["delegates_to", "spawned_by"]);
-    const allIds: string[] = [];
-    const inDegree: Record<string, number> = {};
-    const adjacency: Record<string, string[]> = {};
-
-    // Collect all qualified member ids
-    for (const pod of rigSpec.pods) {
-      for (const member of pod.members) {
-        const qid = `${pod.id}.${member.id}`;
-        allIds.push(qid);
-        inDegree[qid] = 0;
-        adjacency[qid] = [];
-      }
-    }
-
-    // Build adjacency from pod-local edges (qualify them) and cross-pod edges (already qualified)
-    for (const pod of rigSpec.pods) {
-      for (const edge of pod.edges) {
-        if (!LAUNCH_DEP_KINDS.has(edge.kind)) continue;
-        const from = `${pod.id}.${edge.kind === "delegates_to" ? edge.from : edge.to}`;
-        const to = `${pod.id}.${edge.kind === "delegates_to" ? edge.to : edge.from}`;
-        if (adjacency[from]) { adjacency[from]!.push(to); inDegree[to] = (inDegree[to] ?? 0) + 1; }
-      }
-    }
-    for (const edge of rigSpec.edges) {
-      if (!LAUNCH_DEP_KINDS.has(edge.kind)) continue;
-      const from = edge.kind === "delegates_to" ? edge.from : edge.to;
-      const to = edge.kind === "delegates_to" ? edge.to : edge.from;
-      if (adjacency[from] && adjacency[to]) {
-        adjacency[from]!.push(to);
-        inDegree[to] = (inDegree[to] ?? 0) + 1;
-      }
-    }
-
-    // Topological sort with alphabetical tiebreaker
-    const queue = allIds.filter((id) => inDegree[id] === 0).sort();
-    const order: string[] = [];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      order.push(current);
-      for (const neighbor of (adjacency[current] ?? []).sort()) {
-        inDegree[neighbor]! -= 1;
-        if (inDegree[neighbor] === 0) {
-          let inserted = false;
-          for (let i = 0; i < queue.length; i++) {
-            if (queue[i]!.localeCompare(neighbor) > 0) { queue.splice(i, 0, neighbor); inserted = true; break; }
-          }
-          if (!inserted) queue.push(neighbor);
-        }
-      }
-    }
-
-    // Cycle detection: if any nodes remain unvisited, the graph has a cycle
-    if (order.length < allIds.length) {
-      const cycled = allIds.filter((id) => !order.includes(id));
-      throw new Error(`Dependency cycle detected among nodes: ${cycled.join(", ")}`);
-    }
-
-    return order;
-  }
-
   private async processTerminalMember(
     rigId: string,
     rigSpec: PodRigSpec,
@@ -2218,6 +2144,8 @@ export class PodRigInstantiator {
     try {
       nodeId = this.db.transaction(() => {
         const node = this.deps.rigRepo.addNode(rigId, qualifiedId, {
+          // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+          nativePermissionDefault: true,
           runtime: member.runtime,
           model: member.model,
           effort: member.effort,
@@ -2234,6 +2162,9 @@ export class PodRigInstantiator {
           // #2940: a terminal has no agent spec, so the member's own value is the resolved one.
           keepAlive: member.keepAlive === true,
           pool: memberPoolBlock(member),
+          // The same recipe an agent member stores: it keeps the pod's declared defaults (on_demand, cold_start) for a
+          // later member of the pod, here and after the spec file changes. The terminal itself stays checkpoint-only.
+          launchRecipe: { version: 1, rigRoot, rigSpec },
         });
         recordCreated?.(rigId, node.id);
         return node.id;
@@ -2322,6 +2253,8 @@ export class PodRigInstantiator {
       if (spec) keepAlive = resolveKeepAlive(spec, profile, input.member);
     }
     const node = this.deps.rigRepo.addNode(input.rigId, input.qualifiedId, {
+      // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+      nativePermissionDefault: true,
       role: input.member.role,
       runtime: input.member.runtime,
       model: input.member.model,
@@ -2333,6 +2266,7 @@ export class PodRigInstantiator {
       permissionPolicy: input.member.permissionPolicy,
       claudePermissions: input.member.claudePermissions,
       claudeAutoMode: input.member.claudeAutoMode,
+      claudeDenyInsteadOfPrompting: input.member.claudeDenyInsteadOfPrompting,
       claudeTokenRef: input.member.claudeTokenRef,
       claudeMcp: input.member.claudeMcp,
       codexPermissions: input.member.codexPermissions,
@@ -2453,6 +2387,9 @@ export class PodRigInstantiator {
     keepPane?: string;
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
+    /** A model given for this launch only (a restore's `keepModel`): the member's model for this launch; the node and the
+     *  recipe are unchanged. */
+    model?: string;
     },
   ): Promise<{ status: "launched" | "failed" | "attention_required"; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
     processLimits?: SeatProcessLimitsNotice; seatCatalogScanned?: true }> {
@@ -2478,7 +2415,7 @@ export class PodRigInstantiator {
       };
     }
 
-    const member = this.persistedMember(node, context.member);
+    const member = { ...this.persistedMember(node, context.member), ...(opts?.model ? { model: opts.model } : {}) };
 
     // A fresh launch from the recipe runs no rig preflight, so the agent spec it resolves reports its own advisories.
     // The launch uses this same resolution rather than reading the spec again.
@@ -2581,12 +2518,31 @@ export class PodRigInstantiator {
     if (!resolved.ok) return resolved;
     const skills = resolved.config.selectedResources.skills;
     const selected = new Set(skills.map((skill) => skill.effectiveId));
+    const loadoutIds = new Set((resolved.config.skillLoadout?.entries ?? []).map((entry) => entry.id));
     return { ok: true, selection: {
       selected,
       following: skills.filter((skill) => (skill.resource as SkillResource).onRestore === "follow_source").map((skill) => ({
         id: skill.effectiveId,
         source: nodePath.resolve(skill.sourcePath, (skill.resource as SkillResource).path),
       })),
+      // `rig skill loadout --seat <seat> --apply` (discussion #5420): every skill the spec declares today, the agent spec's own
+      // resources and the managed loadout, read as a launch reads them.
+      declared: skills.filter((skill) => !loadoutIds.has(skill.effectiveId)).map((skill) => ({
+        id: skill.effectiveId,
+        source: nodePath.resolve(skill.sourcePath, (skill.resource as SkillResource).path),
+      })),
+      ...(resolved.config.skillLoadout ? { loadout: resolved.config.skillLoadout } : {}),
+      // The startup files a launch installs as skills, each in the folder its source's own folder names (the adapters'
+      // skill_install target), so `rig skill loadout --seat` counts them as declared. A startup file whose content decides
+      // (`auto`) and that couldn't be read is still declared, never dropped: a skill by its name alone (a SKILL.md), or maybe
+      // one, which only its content could say. Reading it as no skill would let an apply remove its saved copy.
+      startupSkills: resolved.startupFiles().flatMap((file): NonNullable<SeatSkillSelection["startupSkills"]>[number][] => {
+        const id = nodePath.basename(nodePath.dirname(file.absolutePath));
+        if (file.deliveryHint === "skill_install") return [{ id, source: file.absolutePath }];
+        if (file.deliveryHint !== "auto") return [];
+        if (resolveConcreteHint(file.path, "", file.orientation) === "skill_install") return [{ id, source: file.absolutePath, unread: "skill" }];
+        return resolveConcreteHint(file.path, "# SKILL", file.orientation) === "skill_install" ? [{ id, source: file.absolutePath, unread: "maybe" }] : [];
+      }),
       // OpenRig's own packaged plugin skills follow the packaged source by default, so an upgrade's copy comes back.
       packaged: packagedSeatSkills(resolved.config.skillLoadout?.entries ?? [], selected),
       warnings: resolved.config.skillWarnings ?? [],
@@ -2633,11 +2589,19 @@ export class PodRigInstantiator {
     if (runtimeSource === "current" && node.runtime !== null) member.runtime = node.runtime;
     const resolved = resolveAgentRef(member.agentRef, recipe.rigRoot, this.deps.fsOps);
     if (!resolved.ok) return { ok: false as const, reason: resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error };
+    // The rig's startup layers (its culture file and rig startup), as the launch resolves the seat (withRigStartupLayers),
+    // so this resolution is the launch's own.
+    const layers = this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId);
     const config = await resolveNodeConfigAsync({ baseSpec: resolved.resolved, importedSpecs: resolved.imports, collisions: resolved.collisions,
-      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod, rig: recipe.rigSpec,
+      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod,
+      rig: this.withRigStartupLayers(recipe.rigSpec, layers),
       skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() }).catch(failedLaunchResolution);
     if (!config.ok) return { ok: false as const, reason: config.errors.join("; ") };
-    return { ok: true as const, config: config.config, collisions: resolved.collisions };
+    return { ok: true as const, config: config.config, collisions: resolved.collisions,
+      // The startup files a launch of this seat delivers, built as the launch builds them; read only when asked. One whose
+      // hint is `auto` and that can't be read keeps that hint here (a launch sends it as text), so a reader can tell it apart.
+      startupFiles: () => this.buildResolvedStartupFiles(resolved.resolved.spec, specStartupRoot(resolved.resolved),
+        resolved.resolved.spec.profiles[member.profile], layers, recipe.rigRoot, context.pod, member, { keepUnreadableAuto: true }) };
   }
 
   /** Whether a persisted recipe contains enough validated source to attempt a fresh launch. */
@@ -2665,6 +2629,22 @@ export class PodRigInstantiator {
     return resolvePermissionPolicyAttachment(ref, rigRoot, {
       readFile: (p) => this.deps.fsOps.readFile(p),
     });
+  }
+
+  /** #4398: store the rig's `watchdogs:` list and retire the jobs of declarations it dropped, in the creating transaction,
+   *  so a database without the migration refuses the rig instead of dropping the list. */
+  private persistRigWatchdogs(rigId: string, rigSpec: PodRigSpec): RetiredDeclaredJob[] {
+    this.deps.rigRepo.setRigWatchdogs(rigId, rigSpec.watchdogs ?? null);
+    return this.deps.declaredWatchdogs?.retireUndeclared(rigId, rigSpec.name, rigSpec.watchdogs ?? []) ?? [];
+  }
+
+  /** Record a grouping default only at creation from the installed kernel templates. Restores and expansions keep
+   *  their rig's stored choice; a copied/exported spec does not acquire built-in provenance from its name. */
+  private persistRigSeatSlice(rigId: string, rigSpec: PodRigSpec, rigRoot: string): void {
+    if (rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(rigId, rigSpec.seatSlice);
+    else if (rigSpecRoot(rigRoot) === rigSpecRoot(nodePath.resolve(import.meta.dirname, "../../specs/rigs/launch/kernel"))) {
+      this.deps.rigRepo.setBuiltinKernelSeatSlice(rigId);
+    }
   }
 
   /** Store the rig's authored startup layers, with the absolute root their paths resolve against. */
@@ -2820,6 +2800,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const resolveResult = input.resolveResult ?? resolveAgentRef(input.member.agentRef, input.rigRoot, this.deps.fsOps);
     if (!resolveResult.ok) {
       const msg = resolveResult.code === "validation_failed"
@@ -2884,7 +2866,7 @@ export class PodRigInstantiator {
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
     // startup text delivers. Made for every Claude and Codex seat, so profile skills land there even with no loadout.
     const seatRuntime = configResult.config.runtime === "claude-code" || configResult.config.runtime === "codex" || configResult.config.runtime === "omp-tui" ? configResult.config.runtime : undefined;
-    const seatSkills = seatRuntime ? seatSkillPaths({ rigId: input.rigId, logicalId: input.qualifiedId, runtime: seatRuntime }) : undefined;
+    const seatSkills = seatRuntime ? seatSkillPaths({ rigId: input.rigId, logicalId: input.qualifiedId, storageKey: seatStorageKey(this.deps.rigRepo.db, input.nodeId), runtime: seatRuntime }) : undefined;
     let loadoutReceipts = 0;
     if (seatSkills && seatRuntime === "claude-code") {
       keptSkillWarnings.push(...ensureSeatSkillPlugin(seatSkills));
@@ -2934,6 +2916,13 @@ export class PodRigInstantiator {
         ...(seatSkills ? { location: seatSkillLocation(seatSkills, seatRuntime) } : {}),
       });
       const loadout = configResult.config.skillLoadout;
+      // An app's skills on this seat (the app skills contract) come from the app as it is now, before the seat's own reconcile carries
+      // them forward as recorded: an app updated or removed while nothing refreshed it (the daemon was down) starts the seat with the
+      // current skill, or none.
+      if (seatSkills && this.deps.appSkills) {
+        keptSkillWarnings.push(...reconcileAppOwnersAtLaunch(loadout, seatSkills.manifestPath, configResult.config.runtime as SkillRuntime, configResult.config.cwd,
+          seatSkillLocation(seatSkills, seatRuntime), this.deps.appSkills, appAssignedTo(this.db, input.rigId, input.qualifiedId)));
+      }
       let projection = reconcile(loadout);
       // Plugin skills never stop a seat that launched before them: if they cannot be
       // projected, the seat starts with the rest of its loadout and says why.
@@ -3072,6 +3061,7 @@ export class PodRigInstantiator {
     (launchResult.warnings ??= []).push(
       ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings, ...earlyRejections].map(warning => `${canonicalSessionName}: ${warning}`),
       ...projectionConflictWarnings(planResult.plan),
+      ...(planResult.plan.runtimeWarnings ?? []),
     );
 
     // Codex project() writes plan entries before startup-file delivery. Protect
@@ -3105,7 +3095,8 @@ export class PodRigInstantiator {
     // replay nothing. The startup orchestrator rebuilds the file after this launch's projection.
     // OPR.0.7.0.13: the compatibility limit, named rather than silent, whichever writer puts a skill in a Claude seat's
     // storage (its loadout, a profile skill, a startup skill file). Nothing falls back to the project.
-    const versionNote = claudeSeatSkillsRoot
+    // #3245: with launch.claude_sideload off the skills don't go through that variable (the start sends their catalog).
+    const versionNote = claudeSeatSkillsRoot && launchResult.claudeSideload
       ? claudeSeatSkillsNote({ loadoutReceipts, planEntries: planResult.plan.entries, startupFiles: protectedFiltered }) : undefined;
     if (versionNote) (launchResult.warnings ??= []).push(`${canonicalSessionName}: ${versionNote}`);
     // OPR.0.7.0.13 (router, R1.1): the one-line seat-skills bootstrap is part of a seat's saved startup files whenever it
@@ -3119,13 +3110,17 @@ export class PodRigInstantiator {
       }]
       : [...protectedFiltered, ...bootstrapLine];
 
+    // An agent image starts through the same native fork (see the session_source dispatch below).
+    const startsAsClaudeFork = input.member.runtime === "claude-code"
+      && (input.member.sessionSource?.mode === "fork" || input.member.sessionSource?.mode === "agent_image");
     const binding: NodeBinding = {
       id: launchResult.binding.id,
       nodeId: input.nodeId,
       tmuxSession: launchResult.binding.tmuxSession,
       tmuxWindow: null,
-      // Only the run-grant launch owners need this anchor; unrelated builtins keep their existing session target.
-      tmuxPane: input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
+      // The run-grant launch owners need this anchor, and so does a Claude fork: its parent's history can scroll Claude's
+      // header off the screen, and then only the process in this pane proves it's ready. Others keep their session target.
+      tmuxPane: startsAsClaudeFork || input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
       cmuxWorkspace: null,
       cmuxSurface: null,
       updatedAt: "",
@@ -3267,12 +3262,13 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding: claudeManagedBlockFile ? { ...binding, claudeManagedBlockFile } : binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: planResult.plan,
       resolvedStartupFiles: finalResolvedStartupFiles,
       startupActions: [
         ...configResult.config.startup.actions,
-        this.buildSessionIdentityAction({
+        buildSessionIdentityAction({
           rigName: input.rigSpec.name,
           pod: input.pod,
           member: input.member,
@@ -3322,6 +3318,10 @@ export class PodRigInstantiator {
         );
       }
     }
+    if ((startupResult.ok || startupResult.startupStatus === "attention_required") && this.deps.declaredWatchdogs) {
+      const declared = this.deps.declaredWatchdogs.armForNode(input.rigId, input.nodeId);
+      if (declared.length > 0) (launchResult.warnings ??= []).push(...declared);
+    }
 
     // OPR.0.3.2.CT — preserve the attention_required distinction so
     // the instantiator can leave a recoverable rig + sessions instead
@@ -3368,6 +3368,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingTerminalMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const terminalRigLayers = this.rigStartupLayers(input.rigSpec, input.rigRoot, input.rigId);
     const startup = resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined,
       rigCultureFile: terminalRigLayers.cultureFile, rigStartup: terminalRigLayers.startup,
@@ -3461,12 +3463,17 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: emptyPlan as any,
       resolvedStartupFiles: resolvedFiles,
       startupActions: startup.actions,
       isRestore: false,
     });
+    if (startupResult.ok && this.deps.declaredWatchdogs) {
+      const declared = this.deps.declaredWatchdogs.armForNode(input.rigId, input.nodeId);
+      if (declared.length > 0) (launchResult.warnings ??= []).push(...declared);
+    }
 
     return {
       status: startupResult.ok ? "launched" : "failed",
@@ -3492,6 +3499,7 @@ export class PodRigInstantiator {
       resolvedSpecName: string;
       resolvedSpecVersion: string;
       resolvedSpecHash: string;
+      agentSummary: string | null;
       effort?: string;
       advisor?: string;
     },
@@ -3533,6 +3541,9 @@ export class PodRigInstantiator {
     }
     // #2940: the resolved keep_alive, written apart so an error above doesn't skip it.
     try { this.deps.rigRepo.setNodeKeepAlive(nodeId, config.keepAlive === true); } catch { /* best-effort */ }
+    // What the agent is for follows the spec this launch resolved: a changed summary replaces the stored one, and a
+    // summary the spec and profile no longer declare is cleared, so an old one never survives a changed spec.
+    try { this.deps.rigRepo.setNodeAgentSummary(nodeId, config.agentSummary); } catch { /* best-effort */ }
   }
 
   private buildTerminalResolvedStartupFiles(
@@ -3582,6 +3593,7 @@ export class PodRigInstantiator {
     rigRoot: string,
     pod: RigSpecPod,
     member: RigSpecPodMember,
+    opts: { keepUnreadableAuto?: boolean } = {},
   ): ResolvedStartupFile[] {
     const files: ResolvedStartupFile[] = [];
     // nodePath imported at top level (ESM)
@@ -3666,7 +3678,7 @@ export class PodRigInstantiator {
       );
     }
 
-    return this.resolveAutoHints(files);
+    return this.resolveAutoHints(files, opts.keepUnreadableAuto === true);
   }
 
   private dedupeProjectedManagedStartupFiles(
@@ -3686,48 +3698,13 @@ export class PodRigInstantiator {
     });
   }
 
-  private buildSessionIdentityAction(input: {
-    rigName: string;
-    pod: RigSpecPod;
-    member: RigSpecPodMember;
-    runtime: string;
-    sessionName: string;
-    resolvedSpecName?: string | null;
-  }): StartupAction {
-    const lines = [
-      input.sessionName,
-      "OpenRig session identity:",
-      `- rig: ${input.rigName}`,
-      `- pod: ${input.pod.id}`,
-      `- pod_label: ${input.pod.label}`,
-      `- member: ${input.member.id}`,
-      input.member.label ? `- member_label: ${input.member.label}` : null,
-      `- logical_id: ${input.pod.id}.${input.member.id}`,
-      input.resolvedSpecName ? `- agent_spec: ${input.resolvedSpecName}` : null,
-      `- runtime: ${input.runtime}`,
-      `- session: ${input.sessionName}`,
-      "This is your startup identity hint. For durable identity recovery after compaction, run:",
-      "  rig whoami --json",
-      "That command returns your full topology context: rig, pod, peers, edges, and transcript path.",
-      "If its peersNote says some peers are not shown, rig whoami --json --all-peers lists them all.",
-    ].filter((line): line is string => Boolean(line));
-
-    return {
-      type: "send_text",
-      value: lines.join("\n"),
-      phase: "after_ready",
-      appliesOn: ["fresh_start", "restore"],
-      idempotent: true,
-      builtin: "session_identity",
-    };
-  }
-
   /**
    * Resolve any remaining 'auto' delivery hints to concrete hints at plan time.
    * Uses the shared resolveConcreteHint resolver (single source of truth).
-   * After this, no file should have deliveryHint === 'auto'.
+   * After this, no file should have deliveryHint === 'auto', except an unreadable one when `keepUnreadable` (a reader of
+   * the seat's declared skills, never a launch).
    */
-  private resolveAutoHints(files: ResolvedStartupFile[]): ResolvedStartupFile[] {
+  private resolveAutoHints(files: ResolvedStartupFile[], keepUnreadable = false): ResolvedStartupFile[] {
     return files.map((f) => {
       if (f.deliveryHint !== "auto") return f;
       try {
@@ -3735,7 +3712,7 @@ export class PodRigInstantiator {
         return { ...f, deliveryHint: resolveConcreteHint(f.path, content, f.orientation) };
       } catch {
         // If file can't be read, default to send_text (safest — delivered after harness ready)
-        return { ...f, deliveryHint: "send_text" as const };
+        return keepUnreadable ? f : { ...f, deliveryHint: "send_text" as const };
       }
     });
   }

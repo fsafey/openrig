@@ -10,19 +10,25 @@ import { resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
 import { resolveNodeConfig, selectedPluginPaths, RESTORE_POLICY_LEVEL, type ResolutionContext } from "./profile-resolver.js";
 import { claudeConflictTargetPath, filterProtectedProjections, planProjection, projectionConflictWarnings, type ProjectionPlan } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
-import { isKeptPluginSkill, reconcileSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
+import { isKeptPluginSkill, reconcileSkillLoadout, resolveSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
-import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths } from "./seat-skill-storage.js";
+import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
+import { selectedCorePluginDir, vendoredCorePluginDir } from "./claude-core-plugin-env.js";
 import { readSeatEffort } from "./seat-effort.js";
+import { reconcileAppOwner } from "./seat-skill-apply.js";
+import { AppAgentStore, appOfOwner, appSkillsOf } from "./studio-app-skills.js";
+import { getDefaultOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 
 /** A seat's runtime for a switch: a built-in one, or a community harness's name, which its installed preset defines. */
 export type SwitchRuntime = "codex" | "claude-code" | "pi" | "omp" | "omp-tui" | (string & {});
 
-/** Where an effective target setting came from. `native_default` means OpenRig passes no flag. */
-export type RuntimeSwitchSettingSource = "explicit" | "agent_spec" | "native_default";
+/** Where an effective target setting came from. `kept`: the seat's own value, which an account move within one runtime keeps.
+ *  `native_default` means OpenRig passes no flag. */
+export type RuntimeSwitchSettingSource = "explicit" | "kept" | "agent_spec" | "native_default";
 export interface RuntimeSwitchSetting { value: string | null; source: RuntimeSwitchSettingSource }
 export interface RuntimeSwitchSettings {
   model: RuntimeSwitchSetting;
@@ -36,13 +42,15 @@ export interface RuntimeSwitchMaterials {
   /** Source-runtime settings the switch clears instead of mapping. */
   dropped: Array<{ setting: string; value: string }>;
   /** The seat's own agent spec, re-resolved for the target; null for a seat launched without one. */
-  resolvedSpec: { name: string; version: string; hash: string; restorePolicy: string } | null;
+  resolvedSpec: { name: string; version: string; hash: string; restorePolicy: string; agentSummary: string | null } | null;
   plan: ProjectionPlan;
   files: ResolvedStartupFile[];
   actions: StartupAction[];
   seatSkills: SeatSkillPaths;
   /** Plugin paths the target's resolved spec selects (what decides its openrig-core plugin, as at launch). */
   pluginPaths: string[];
+  /** #3245: `launch.claude_sideload` as the switch read it (its input). */
+  claudeSideload: boolean;
   /** Startup text the successor reads as part of its first turn (its identity first, then send_text files and actions). */
   firstTurn: string;
   /** Startup slash commands a switch does not run, named in the preview. */
@@ -50,7 +58,7 @@ export interface RuntimeSwitchMaterials {
   warnings: string[];
   /** Writes the target's seat storage, projects its materials and delivers its pre-launch files. Returns notes. */
   prepare(binding: NodeBinding, adapter: RuntimeAdapter): Promise<string[]>;
-  bindingAdditions(): Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "claudeActivitySelected">;
+  bindingAdditions(): Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "claudeActivitySelected" | "roleMcpEntries">;
 }
 
 export interface RuntimeSwitchMaterialsInput {
@@ -59,6 +67,8 @@ export interface RuntimeSwitchMaterialsInput {
   rigName: string;
   canonicalSession: string;
   runtime: SwitchRuntime;
+  /** #3245: `launch.claude_sideload` as the switch read it, for its plan and its successor's launch. */
+  claudeSideload: boolean;
   explicit: { model?: string; effort?: string; codexConfigProfile?: string };
   saved: ParsedStartupContext | null;
   claudeManagedBlockFile?: ClaudeManagedBlockFile;
@@ -74,7 +84,8 @@ const IDENTITY_RUNTIME_LINE = /^- runtime: .*$/m;
 /**
  * Plan the target runtime's launch as if the seat had been declared on it: explicit options first, then the seat's own
  * agent spec resolved for the target, otherwise the target's native default. Source-runtime settings are cleared and
- * listed, never mapped. Planning reads only; `prepare` writes, and only into the target runtime's own seat storage and
+ * listed, never mapped. An account move within one runtime instead keeps the seat's own model, effort, advisor and Codex
+ * profile where none is given, and clears nothing. Planning reads only; `prepare` writes, and only into the target runtime's own seat storage and
  * projection targets (the predecessor's storage is keyed by its runtime and is not touched). Throws a message that
  * names what is missing when the target can't be planned.
  */
@@ -83,7 +94,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   const { node, runtime } = input;
   const cwd = node.cwd!;
   const warnings: string[] = [];
-  const seatSkills = seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, runtime }, input.openrigHome);
+  const seatSkills = seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime }, input.openrigHome);
   const emptyPlan: ProjectionPlan = { runtime, cwd, entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] };
   let plan = emptyPlan;
   let resolvedSpec: RuntimeSwitchMaterials["resolvedSpec"] = null;
@@ -111,7 +122,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     // The node holds a resolved value, not a member override: keep the narrower policy without rejecting a newly narrowed spec.
     const restorePolicy = node.restorePolicy && (RESTORE_POLICY_LEVEL[node.restorePolicy] ?? -1) > (RESTORE_POLICY_LEVEL[config.restorePolicy] ?? 0)
       ? node.restorePolicy : config.restorePolicy;
-    resolvedSpec = { name: config.resolvedSpecName, version: config.resolvedSpecVersion, hash: config.resolvedSpecHash, restorePolicy };
+    resolvedSpec = { name: config.resolvedSpecName, version: config.resolvedSpecVersion, hash: config.resolvedSpecHash, restorePolicy, agentSummary: config.agentSummary };
     const declared = specSettingsForRuntime(source.resolved.spec, member.profile, runtime);
     specModel = declared.model;
     specEffort = declared.effort;
@@ -129,20 +140,22 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       lastHashLookup: (file) => manifests.lastHash(file) });
     if (!projected.ok) throw new Error(`The seat's materials can't be planned for ${runtime}: ${projected.errors.join("; ")}`);
     plan = projected.plan;
-    warnings.push(...projectionConflictWarnings(plan));
+    warnings.push(...projectionConflictWarnings(plan), ...(plan.runtimeWarnings ?? []));
     // As at launch: an operator-edited skill target is protected, not overwritten.
     if (runtime === "codex") plan.entries = plan.entries.filter((entry) => entry.category !== "skill" || entry.classification !== "operator_conflict");
   } else if (input.saved?.plan.entries.length) {
     throw new Error("This seat has saved projections but no agent spec to resolve them from, so its materials can't be planned for the target runtime.");
   }
 
-  const settings = resolveSettings(input.explicit, runtime, { model: specModel, effort: specEffort, advisor: specAdvisor });
-  const dropped = [...droppedSourceSettings(input.db, node), ...otherRuntimeSpecSettings];
+  const sameRuntime = node.runtime === runtime;
+  const settings = resolveSettings(input.explicit, runtime, { model: specModel, effort: specEffort, advisor: specAdvisor },
+    sameRuntime ? ownSettings(input.db, node) : {});
+  const dropped = sameRuntime ? [] : [...droppedSourceSettings(input.db, node), ...otherRuntimeSpecSettings];
 
   // Saved startup files are runtime-neutral except the seat-skills pointer and a Codex seat's catalog; those are rebuilt
   // for the target. Managed guidance the target projects isn't also delivered as a file (the launch's own rule).
   const sourceSeat = node.runtime === "codex" || node.runtime === "claude-code" || node.runtime === "pi" || node.runtime === "omp-tui"
-    ? seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, runtime: node.runtime }, input.openrigHome) : undefined;
+    ? seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: node.runtime }, input.openrigHome) : undefined;
   const pointer = seatSkillsPointerStartupFile();
   const projectedGuidance = new Set(plan.entries
     .filter((entry) => entry.category === "guidance" && entry.mergeStrategy === "managed_block").map((entry) => entry.absolutePath));
@@ -150,18 +163,26 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   const neutral = (input.saved?.resolvedStartupFiles ?? []).map((file) => reanchorBuiltinStartupFile(file)).filter((file) => file.absolutePath !== pointer.absolutePath
     && file.absolutePath !== sourceSeat?.catalogPath && !(file.deliveryHint === "guidance_merge" && projectedGuidance.has(file.absolutePath)));
   const delivered = filterProtectedProjections(neutral, plan).delivered;
-  const files: ResolvedStartupFile[] = [...delivered, pointer, ...(runtime === "codex" ? [{
+  // #3245: a Claude target launched with launch.claude_sideload off reads its skills from the same catalog.
+  const sendsCatalog = runtime === "codex" || (runtime === "claude-code" && !input.claudeSideload);
+  const catalogFile: ResolvedStartupFile = {
     path: "openrig-seat-skills.md", absolutePath: seatSkills.catalogPath, ownerRoot: seatSkills.root,
-    deliveryHint: "send_text" as const, required: false, appliesOn: ["fresh_start", "restore"] as ("fresh_start" | "restore")[],
-  }] : [])];
+    deliveryHint: "send_text", required: false, appliesOn: ["fresh_start", "restore"],
+  };
+  const files: ResolvedStartupFile[] = [...delivered, pointer, ...(runtime === "codex" ? [catalogFile] : [])];
 
   const actions = (input.saved?.startupActions ?? []).map((action) => action.builtin === "session_identity" && IDENTITY_RUNTIME_LINE.test(action.value)
-    ? { ...action, value: action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`) } : action);
+    ? { ...action, value: withSeatNotesPointer(action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`),
+      { runtime, rigName: input.rigName, sessionName: input.canonicalSession }) } : action);
   const identity = actions.find((action) => action.builtin === "session_identity");
   const firstTurn: string[] = identity ? [identity.value] : [];
   const notRun: string[] = [];
   const preLaunch: ResolvedStartupFile[] = [];
-  const postLaunch: ResolvedStartupFile[] = [];
+  // #3245: a Claude target's catalog is sent in this switch only, not saved with the startup context (`files`): each later
+  // start follows the setting its own launch reads.
+  const postLaunch: ResolvedStartupFile[] = sendsCatalog && runtime === "claude-code" ? [catalogFile] : [];
+  // Set by `prepare` when the catalog's path runs through a link: it isn't read through it, so it isn't sent.
+  let catalogLinked = false;
   // A community harness places no startup files (its docs say so), so `send_text` material is not queued for delivery to
   // one: the successor would read a contract the harness was never meant to take. The identity line still goes in the
   // handover itself, which is what the seat needs.
@@ -188,9 +209,10 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   }
 
   return {
-    settings, dropped, resolvedSpec, plan, files, actions, seatSkills, pluginPaths, notRun, warnings,
+    settings, dropped, resolvedSpec, plan, files, actions, seatSkills, pluginPaths, claudeSideload: input.claudeSideload, notRun, warnings,
     get firstTurn() {
       const texts = postLaunch.flatMap((file) => {
+        if (catalogLinked && file.absolutePath === seatSkills.catalogPath) return [];
         try { return [`--- Seat material: ${file.path} ---\n${fsOps.readFile(file.absolutePath)}`]; }
         catch { return []; }
       });
@@ -198,6 +220,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     },
     bindingAdditions: () => ({
       seatSkillsRoot: seatSkills.skillsRoot,
+      roleMcpEntries: plan.entries,
       ...(runtime === "claude-code" ? { claudeActivitySelected: plan.entries.some(entry => entry.category === "runtime_resource"
         && entry.resourceType === CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE) } : {}),
       ...(runtime === "claude-code" && input.claudeManagedBlockFile ? { claudeManagedBlockFile: input.claudeManagedBlockFile } : {}),
@@ -211,6 +234,36 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         if (guidance.note) notes.push(guidance.note);
       }
       if (runtime === "claude-code") notes.push(...ensureSeatSkillPlugin(seatSkills));
+      // First, as at a launch, the apps whose agent this seat is (the app skills contract) give the new runtime their skills, with or without
+      // an agent spec, so the seat's own reconcile below (which carries every other owner's copy forward as recorded) meets them as they are now:
+      // the record names the seat, not its runtime, and the target runtime's storage holds only what it had when the seat last ran on it.
+      // An app it held then that the record, once read, no longer names for this seat loses its copy there; a record that can't be read
+      // leaves those copies as they are. An app that fails is tried once more after the seat's own reconcile, which may repair a copy of the
+      // seat's that it carried forward; one that still fails is a note, and the switch goes on.
+      const appRetries: Array<{ appId: string; again: () => ReturnType<typeof reconcileAppOwner>; first: ReturnType<typeof reconcileAppOwner> }> = [];
+      if (!isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp") {
+        const skillRuntime = runtime as SkillRuntime, location = seatSkillLocation(seatSkills, skillRuntime);
+        const base = skillLoadout ?? (() => {
+          const r = resolveSkillLoadout({ catalogRoot: input.resolution?.skillsRoot ?? (input.resolution?.homedir ? nodePath.join(input.resolution.homedir, ".openrig", "skills") : getDefaultOpenRigPath("skills")),
+            ...(input.resolution?.systemSkills !== undefined ? { systemSkills: input.resolution.systemSkills } : {}) });
+          return r.ok ? r.loadout : null;
+        })();
+        const studio = process.env.OPENRIG_STUDIO_DIR || nodePath.join(input.openrigHome ?? getOpenRigHome(), "studio");
+        let assigned = new Set<string>(), recordRead = true;
+        try { assigned = new Set(new AppAgentStore(input.db).list().filter((a) => a.rigId === input.node.rigId && a.logicalId === input.node.logicalId).map((a) => a.appId)); }
+        catch { recordRead = false; }
+        let held: string[] = [];
+        try { held = Object.keys((JSON.parse(readFileSync(location.manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}).flatMap((o) => appOfOwner(o) ?? []); }
+        catch { /* no record in the target runtime's storage yet */ }
+        // Known-stale owners first (only once the record was read), so a name one held never blocks an app this seat has now.
+        for (const appId of new Set([...held.filter((id) => !assigned.has(id)), ...assigned])) {
+          if (!recordRead) { notes.push(`app_skills_not_projected: ${appId}: the apps' agent record couldn't be read, so its skills here are kept as they were`); continue; }
+          if (!base) { notes.push(`app_skills_not_projected: ${appId}: the skills catalog couldn't be read`); continue; }
+          const entries = assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [];
+          const again = () => reconcileAppOwner(base, appId, entries, skillRuntime, cwd, location), app = again();
+          if (!app.ok) appRetries.push({ appId, again, first: app });
+        }
+      }
       // A community harness takes no skills or guidance, so there is nothing to project for it, and the note says so.
       if (skillLoadout && isCommunityHarnessRuntime(runtime)) {
         notes.push(`${runtime} is a community harness: it takes no skills, so the seat's skill loadout isn't projected.`);
@@ -230,14 +283,31 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         if (!projection.ok) throw new Error(projection.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
         for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
       }
+      const seatReconciled = !!skillLoadout && !isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp";
+      for (const { appId, again, first } of appRetries) {
+        const app = seatReconciled ? again() : first;
+        if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
+      }
       const projected = await adapter.project(plan, binding);
       if (projected.failed.length) throw new Error(projected.failed.map((failure) => `${failure.effectiveId}: ${failure.error}`).join("; "));
       // #2456: a kept guidance block is named, as at a start, so the switch's result and the successor's first turn say so.
       notes.push(...(projected.warnings ?? []));
-      if (runtime === "codex") {
-        const catalog = writeSeatSkillCatalog(seatSkills);
+      if (sendsCatalog) {
+        // #3245: a Claude target that selected openrig-core lists its skills where the vendored plugin keeps them.
+        const coreDir = runtime === "claude-code" && vendoredCorePluginDir() ? selectedCorePluginDir(pluginPaths ?? []) : undefined;
+        const sideloadOff = runtime === "claude-code"
+          ? { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [], coreNotLoaded: !!coreDir } : undefined;
+        const catalog = writeSeatSkillCatalog(seatSkills, sideloadOff);
         if (catalog.kept) notes.push(seatCatalogKeptNote(catalog));
         notes.push(...seatSkillRejectionNotes(catalog));
+        catalogLinked = catalog.reason === "linked";
+        // The router the seat reads as a file lists the same skills, as a start writes it.
+        if (sideloadOff) {
+          try {
+            const router = writeSeatSkillRouter(seatSkills, sideloadOff);
+            if (router.kept) notes.push(seatRouterKeptNote(router));
+          } catch (error) { notes.push(`seat_router_not_written: ${(error as Error).message}`); }
+        }
       }
       const delivered = await adapter.deliverStartup(preLaunch, binding);
       if (delivered.failed.length) throw new Error(delivered.failed.map((failure) => `${failure.path}: ${failure.error}`).join("; "));
@@ -255,10 +325,21 @@ function findAgentSource(node: Node, saved: ParsedStartupContext, fsOps: AgentRe
   if (node.agentRef?.startsWith("path:")) savedRoots.add(node.agentRef.slice("path:".length));
   for (const entry of saved.plan.entries) savedRoots.add(reanchorShippedProjectionEntry(entry).sourcePath);
   for (const file of saved.resolvedStartupFiles) savedRoots.add(reanchorBuiltinStartupFile(file).ownerRoot);
-  const sources = (roots: Set<string>) => [...roots]
-    .filter((root) => nodePath.isAbsolute(root) && fsOps.exists(nodePath.join(root, "agent.yaml")))
-    .map((root) => resolveAgentRef(`path:${root}`, root, fsOps))
-    .flatMap((result) => result.ok && result.resolved.spec.name === node.resolvedSpecName ? [result] : []);
+  // #2341: each place looked, and why it didn't give the seat's spec (no such folder, no agent.yaml, a spec that didn't
+  // resolve, or a spec with another name), so a refusal says what failed where rather than calling every place empty.
+  const looked = new Map<string, string>();
+  const sources = (roots: Set<string>) => [...roots].flatMap((root) => {
+    if (!nodePath.isAbsolute(root)) { looked.set(root, "not an absolute path"); return []; }
+    if (!fsOps.exists(nodePath.join(root, "agent.yaml"))) { looked.set(root, fsOps.exists(root) ? "no agent.yaml" : "no such folder"); return []; }
+    const result = resolveAgentRef(`path:${root}`, root, fsOps);
+    if (!result.ok) {
+      looked.set(root, `its agent.yaml didn't resolve: ${result.code}, ${"errors" in result ? result.errors.join("; ") : result.error}`);
+      return [];
+    }
+    if (result.resolved.spec.name !== node.resolvedSpecName) { looked.set(root, `its agent.yaml is the spec ${result.resolved.spec.name}`); return []; }
+    looked.delete(root);
+    return [result];
+  });
   const fromSaved = sources(savedRoots);
   // A `local:` ref resolves against the rig root, which isn't recorded. Its remainder is taken two ways: as an absolute
   // path, and against a root — first the one the rig recorded (`rigs.install_root`), since that is the root its launch
@@ -289,8 +370,10 @@ function findAgentSource(node: Node, saved: ParsedStartupContext, fsOps: AgentRe
   const found = fromSaved.length ? fromSaved : sources(refRoots);
   const unique = new Map(found.map((source) => [source.resolved.sourcePath, source]));
   if (unique.size !== 1) {
+    const where = [...looked].map(([root, why]) => `${root} (${why})`);
     throw new Error(unique.size === 0
-      ? `The seat's agent spec (${node.resolvedSpecName ?? node.agentRef}) wasn't found where its last launch read it.`
+      ? `The seat's agent spec (${node.resolvedSpecName ?? node.agentRef}) wasn't found where its last launch read it. ${where.length
+        ? `Where it looked: ${where.join("; ")}.` : "Its saved startup context names no folder to look in."}`
       : `The seat's agent spec (${node.resolvedSpecName}) was found in more than one place: ${[...unique.keys()].join(", ")}.`);
   }
   return [...unique.values()][0]!;
@@ -326,16 +409,25 @@ function resolveSettings(
   explicit: RuntimeSwitchMaterialsInput["explicit"],
   runtime: SwitchRuntime,
   spec: { model?: string; effort?: string; advisor?: string },
+  own: { model?: string; effort?: string; advisor?: string; codexConfigProfile?: string },
 ): RuntimeSwitchSettings {
-  const pick = (given: string | undefined, fromSpec: string | undefined): RuntimeSwitchSetting => given
-    ? { value: given, source: "explicit" } : fromSpec ? { value: fromSpec, source: "agent_spec" } : { value: null, source: "native_default" };
+  const pick = (given: string | undefined, kept: string | undefined, fromSpec: string | undefined): RuntimeSwitchSetting => given
+    ? { value: given, source: "explicit" } : kept ? { value: kept, source: "kept" }
+    : fromSpec ? { value: fromSpec, source: "agent_spec" } : { value: null, source: "native_default" };
   return {
-    model: pick(explicit.model, spec.model),
-    effort: pick(explicit.effort, spec.effort),
+    model: pick(explicit.model, own.model, spec.model),
+    effort: pick(explicit.effort, own.effort, spec.effort),
     // Advisor is Claude's; a Codex successor launches without one.
-    advisor: runtime === "claude-code" ? pick(undefined, spec.advisor) : { value: null, source: "native_default" },
-    codexConfigProfile: runtime === "codex" ? pick(explicit.codexConfigProfile, undefined) : { value: null, source: "native_default" },
+    advisor: runtime === "claude-code" ? pick(undefined, own.advisor, spec.advisor) : { value: null, source: "native_default" },
+    codexConfigProfile: runtime === "codex" ? pick(explicit.codexConfigProfile, own.codexConfigProfile, undefined) : { value: null, source: "native_default" },
   };
+}
+
+/** The seat's own settings, which an account move within one runtime keeps: its saved model, the effort it launches with
+ *  (its `rig seat set-effort` choice, else its authored effort), its advisor and its Codex profile. */
+function ownSettings(db: Database.Database, node: Node): { model?: string; effort?: string; advisor?: string; codexConfigProfile?: string } {
+  return { model: node.model ?? undefined, effort: readSeatEffort(db, node.id)?.effective ?? node.effort ?? undefined,
+    advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined };
 }
 
 function droppedSourceSettings(db: Database.Database, node: Node): RuntimeSwitchMaterials["dropped"] {

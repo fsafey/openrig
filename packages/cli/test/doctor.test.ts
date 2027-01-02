@@ -75,6 +75,17 @@ describe("runDoctorChecks", () => {
     expect(runDoctorChecks(base).checks.find((c) => c.name === "tmux_capture")).toMatchObject({ status: "pass" });
   });
 
+  it("gives native Windows guidance when the capture probe fails", () => {
+    const base = makeDeps();
+    const deps = makeDeps({ platform: "win32", exec: (cmd, opts) => {
+      if (cmd.includes("capture-pane -p")) throw new Error("capture failed");
+      return base.exec(cmd, opts);
+    } });
+    const check = runDoctorChecks(deps).checks.find(c => c.name === "tmux_capture");
+    expect(check).toMatchObject({ status: "fail", fix: expect.stringContaining("psmux") });
+    expect(check?.fix).not.toContain("/usr/local/bin");
+  });
+
   it("daemon dist missing -> fail with guidance", () => {
     const deps = makeDeps({ exists: () => false });
     const { checks } = runDoctorChecks(deps);
@@ -185,6 +196,7 @@ describe("runDoctorChecks", () => {
   // A Codex sandbox refused to start the check's process; "tmux not found" sent the agent to install a tmux it had.
   it.each(["EPERM", "EACCES"])("tmux refused permission to run (%s) -> says so, not 'not found' or install", (code) => {
     const deps = makeDeps({
+      platform: "win32",
       exec: (cmd: string) => {
         if (cmd === "tmux -V") throw Object.assign(new Error(`spawnSync /bin/sh ${code}`), { code });
         return "";
@@ -195,6 +207,7 @@ describe("runDoctorChecks", () => {
     expect(tmuxCheck?.status).toBe("fail");
     expect(tmuxCheck?.message).toBe(`tmux couldn't be run from this shell (spawnSync /bin/sh ${code}).`);
     expect(tmuxCheck?.message).not.toContain("not found");
+    expect(tmuxCheck?.fix).toContain("Get-Command tmux");
     expect(tmuxCheck?.fix).not.toContain("brew install");
   });
 
@@ -516,6 +529,53 @@ describe("runDoctorChecks", () => {
     const { checks } = runDoctorChecks(deps);
     const nodeCheck = checks.find((c) => c.name === "node_version");
     expect(nodeCheck?.status).toBe("pass");
+  });
+
+  it.each(["OPENRIG_HOME", "RIGGED_HOME"])("checks the real %s and transcripts beside an outside database", (homeKey) => {
+    const home = "/tmp/doctor-home";
+    const transcripts = "/tmp/separate-database/transcripts";
+    const checked: string[] = [];
+    const deps = makeDeps({
+      env: { [homeKey]: home },
+      configStore: { resolve: () => ({ ...defaultConfig,
+        db: { path: "/tmp/separate-database/openrig.sqlite" },
+        transcripts: { enabled: true, path: transcripts },
+      }) },
+      checkWritable: (dir) => { checked.push(dir); if (dir === transcripts) throw new Error("permission denied"); },
+    });
+    const result = runDoctorChecks(deps).checks.find(check => check.name === "writable_home");
+    expect(checked).toContain(home);
+    expect(checked).toContain(transcripts);
+    expect(result).toMatchObject({ status: "fail", message: expect.stringContaining(`${transcripts} (Transcript directory)`) });
+  });
+
+  it("does not check an unwritable transcript folder when capture is disabled", () => {
+    const home = "/tmp/doctor-home";
+    const database = "/tmp/separate-database";
+    const transcripts = `${database}/transcripts`;
+    const created: string[] = [];
+    const checked: string[] = [];
+    const result = runDoctorChecks(makeDeps({
+      env: { OPENRIG_HOME: home },
+      configStore: { resolve: () => ({ ...defaultConfig,
+        db: { path: `${database}/openrig.sqlite` },
+        transcripts: { enabled: false, path: transcripts },
+      }) },
+      mkdirp: (dir) => { created.push(dir); },
+      checkWritable: (dir) => { checked.push(dir); if (dir === transcripts) throw new Error("permission denied"); },
+    })).checks.find(check => check.name === "writable_home");
+    expect(result).toMatchObject({ status: "pass", message: "Writable state paths verified." });
+    expect(created).toEqual([home, database]);
+    expect(checked).toEqual([home, database]);
+  });
+
+  it("reports an unwritable real home even when the separate database folder is writable", () => {
+    const home = "/tmp/doctor-real-home";
+    const result = runDoctorChecks(makeDeps({
+      env: { OPENRIG_HOME: home },
+      checkWritable: (dir) => { if (dir === home) throw new Error("permission denied"); },
+    })).checks.find(check => check.name === "writable_home");
+    expect(result).toMatchObject({ status: "fail", message: expect.stringContaining(`${home} (OpenRig home)`) });
   });
 
   it("writable_home missing -> fail with guidance", () => {
@@ -1128,6 +1188,12 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG} in the environment the app starts with`);
     // A restart doesn't retry the plugin's failed server; a reconnect does.
     expect(row?.fix).toContain("Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect)");
+    // Claude Desktop reads PATH only when it starts, so the fix says to quit and reopen it, and its plugin starts a bare node, so
+    // the login PATH needs node's folder whichever way rig is found.
+    expect(row?.fix).toContain("Claude Desktop reads PATH only when it starts: once PATH is set, quit it and open it again.");
+    expect(row?.fix).toContain("Claude Desktop also starts the openrig plugin's server and hooks with a bare node, so its login PATH needs node's folder too");
+    // In the order a person follows: node's folder goes on the login PATH before Desktop is quit and reopened.
+    expect(row!.fix!.indexOf("needs node's folder too")).toBeLessThan(row!.fix!.indexOf("quit it and open it again"));
     expect(row?.fix).not.toContain("restart the app");
     // The check starts from the app's PATH, as this row does: a login shell run from this terminal inherits rig's folder.
     expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
@@ -1257,6 +1323,42 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(check({ rigLookup: { ...lookup({ login: null, rigs: [RIG] }), recordedRig: () => null } })).toMatchObject({ status: "skipped" });
   });
 
+  // Windows has no /bin/sh and no login shell for an app to ask: the plugin's login stage runs only when its own environment
+  // sets SHELL. The row must not name `sh -l`, or run a login shell through cmd.exe, for a lookup that has no such stage.
+  describe("on Windows", () => {
+    const WIN_HOME = "C:\\Users\\sam\\.openrig-not-there";
+    const winCheck = (env: NodeJS.ProcessEnv, overrides: Partial<DoctorDeps> = {}) =>
+      runDoctorChecks(makeDeps({ platform: "win32", env: { USERPROFILE: "C:\\Users\\sam", OPENRIG_HOME: WIN_HOME, PATH: "C:\\Windows\\system32", ...env }, ...overrides }))
+        .checks.find((c) => c.name === "rig_login_shell");
+
+    it.each([
+      ["no SHELL, as in PowerShell or cmd", {}],
+      ["Git Bash's SHELL", { SHELL: "C:\\Program Files\\Git\\usr\\bin\\bash.exe" }],
+    ])("with %s, it asks no login shell and says why it checked nothing", (_label, env) => {
+      const execd: string[] = [];
+      const row = winCheck(env, { exec: (cmd: string) => { execd.push(cmd); return ""; } });
+      expect(row).toMatchObject({ status: "skipped" });
+      expect(row?.message).toContain("Windows has no login shell for an app to ask");
+      expect(row?.message).toContain("OPENRIG_RIG_BIN, then PATH, in the app's own environment");
+      expect(row?.message).not.toContain("sh -l");
+      expect(row?.message).not.toContain("bash.exe -l");
+      expect(execd.filter((cmd) => cmd.includes("-lc"))).toEqual([]);
+    });
+
+    it("OpenRig's home recording a rig is still the plugin's last place to look, so it passes", () => {
+      const row = winCheck({}, { rigLookup: { ...lookup({ login: null, rigs: [] }), recordedRig: () => ["C:\\node\\node.exe", "C:\\cli\\dist\\bin-wrapper.js"] } });
+      expect(row).toMatchObject({ status: "pass" });
+      expect(row?.message).toContain("Windows has no login shell for an app to ask, but OpenRig's home records the rig its daemon last started with");
+    });
+
+    it("an OPENRIG_RIG_BIN that runs is still honoured", () => {
+      const bin = "C:\\tools\\rig.cmd";
+      const row = winCheck({ OPENRIG_RIG_BIN: bin }, { rigLookup: lookup({ login: null, rigs: [bin] }) });
+      expect(row).toMatchObject({ status: "pass" });
+      expect(row?.message).toContain(`OPENRIG_RIG_BIN names an executable rig (${bin})`);
+    });
+  });
+
   it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(
     "a working explicit executable takes precedence even when the login path is %s", (login) => {
       const bin = "/opt/chosen rig/bin/rig";
@@ -1376,7 +1478,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row).toMatchObject({ status: "warn" });
     expect(row?.message).toContain(`A login shell (zsh -l) finds rig at ${RIG}, but it doesn't start with that shell's PATH (/usr/bin/env: 'node': No such file or directory)`);
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${nvm}:$PATH"`);
-    expect(row?.fix).toContain("then restart the app");
+    expect(row?.fix).toContain("then restart the app (Claude Desktop: quit it and open it again, since it reads PATH only when it starts)");
     expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
     // This terminal's rig from another install than the one running doctor: the check names the rig just run instead.
     const other = check({ rigLookup: { ...lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }), ...broken } });

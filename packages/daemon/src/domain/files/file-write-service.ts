@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveAllowedPath, type AllowlistRoot } from "./path-safety.js";
+import { getOpenRigHome } from "../../openrig-compat.js";
 
 export interface FileWriteRequest {
   rootName: string;
@@ -87,11 +88,7 @@ export interface FileWriteServiceOpts {
   now?: () => Date;
 }
 
-const DEFAULT_AUDIT_FILE = path.join(
-  process.env.HOME ?? process.env.USERPROFILE ?? "/tmp",
-  ".openrig",
-  "file-edit-audit.jsonl",
-);
+const DEFAULT_AUDIT_FILE = path.join(getOpenRigHome(), "file-edit-audit.jsonl");
 
 export class FileWriteService {
   private readonly allowlist: AllowlistRoot[];
@@ -293,6 +290,16 @@ export class FileWriteService {
     }
 
     return { absolutePath: target, newMtime, newContentHash, byteCountDelta: newContent.byteLength };
+  }
+
+  /**
+   * One audit row for a save another writer made for this daemon's files route: the local Studio Files service, on a
+   * root Studio keeps in its history. The same file as every other save, so the route's record stays whole; the row
+   * says which writer saved it. The save has already landed, so a failed append throws for the caller to report, never
+   * to undo it.
+   */
+  recordDelegatedWrite(row: Record<string, unknown>): void {
+    this.appendAuditRow({ ts: this.now().toISOString(), ...row });
   }
 
   private appendAuditRow(row: Record<string, unknown>): void {

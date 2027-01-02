@@ -1,26 +1,30 @@
+import { claudeDenyInsteadOfPromptingStatus, type ClaudeDenyInsteadOfPromptingStatus } from "./claude-permission-rules.js";
 import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
 import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
+import { readSeatReaperSettings, type SeatReaperSettings } from "./seat-reaper-settings.js";
 import { homedir } from "node:os";
 import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
-import type { RigRepository } from "./rig-repository.js";
-import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import { RigRepository } from "./rig-repository.js";
+import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
+import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory, getNodeInventoryEntry, providerFailureSinceLimit, retainedProviderFailure } from "./node-inventory.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
 import { recordedRunner, resolveCurrentSessionAddress, sessionCommunityRunnerSelect } from "./session-registry.js";
 import type { NodeInventoryEntry, SeatIdentityVerdict } from "./types.js";
-import { NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
+import { isNewTeamAutoDefault, NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
 import { AppliedLaunchObservationStore, type StoredAppliedLaunchObservation } from "./applied-launch-observation-store.js";
 import { planPermissionAccount, type PermissionAccount } from "./permission-account.js";
 import { seatAccountHome, RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "./seat-runtime-home.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { unavailablePermissionStop, type PermissionStopStatus } from "./permission-stop-observation.js";
-import type { AgentActivityStore } from "./agent-activity-store.js";
+import { latestClaudePermissionMode, type AgentActivityStore } from "./agent-activity-store.js";
 import { readRefocusRecord, type RefocusRecord } from "./refocus-record.js";
 import { readGuidanceProjection, type GuidanceProjection, type GuidanceSession } from "./guidance-projection.js";
 import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js";
+import { resolveOpenRigHome } from "../openrig-compat.js";
 
 const SEAT_LOOKUP_GUIDANCE = "List seats with: rig ps --nodes";
 
@@ -58,10 +62,23 @@ export interface SeatStatus {
   session_status: string | null;
   /** The same capture-free activity projection served by rig ps --nodes. */
   activityState?: NodeInventoryEntry["activityState"];
+  /** Beside a held usage limit only: the current sign-in or billing failure (reason, Claude's value, when), as rig ps serves it. */
+  agentActivity?: NodeInventoryEntry["agentActivity"];
   /** A seat attached from an outside program (`rig attach`): its liveness is unknown to OpenRig, and its own newest queue
    *  action is the only evidence (node-inventory's externalAttachment). */
   external_attachment?: NonNullable<NodeInventoryEntry["externalAttachment"]>;
   standby_stopped?: true;
+  /** The seat is on_demand: it sleeps once its work is done, and new work wakes it (node-inventory's onDemand). */
+  on_demand?: true;
+  /** Whether an on_demand seat actually sleeps here now: `on`, or why not (seat scaling is off, observe only, its rig is
+   *  protected), or `unknown` when the settings can't be read. Only present with `on_demand`. */
+  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "reaper_stopped" | "unknown";
+  /** With `reaper_stopped`: the reaper's recorded end (reap-cap, failed-passes, stop_uncertain), which stops all sleeping
+   *  until it's cleared (seat-scaling.md). */
+  reaper_end?: string;
+  /** With `on`, for an awake on_demand seat: the reaper's latest reason for leaving it awake (input-not-empty,
+   *  quiet-window, pending-work, ineligible, defer-probe-failed, post-compact-stage-owed), when it has one. */
+  reaper_decision?: string;
   /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
    *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
   lifecycle_state: NodeInventoryEntry["lifecycleState"];
@@ -97,7 +114,7 @@ export interface SeatStatus {
   guidance?: GuidanceProjection;
   terminalPolicy: ReturnType<TerminalPolicyStore["account"]> | { state: "unknown"; error: string };
   permissions: {
-    selectionState: "explicit" | "inherit" | "unknown";
+    selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: StoredNativePermissionSelection | null;
     lastLaunchArguments: StoredAppliedLaunchObservation | null;
     nativeEffect: "unverified";
@@ -107,6 +124,7 @@ export interface SeatStatus {
     account?: PermissionAccount;
     /** A Claude seat's autoMode block, saved against the last launch's; absent when neither has one. */
     claudeAutoMode?: ClaudeAutoModeStatus;
+    claudeDenyInsteadOfPrompting?: ClaudeDenyInsteadOfPromptingStatus;
   };
 }
 
@@ -119,16 +137,30 @@ interface SeatMatch {
   entry: NodeInventoryEntry;
 }
 
+/** #5140: the name a seat command hands the delivery guard. A name the guard resolves stays as written. A logical
+ *  pod.member@rig reference becomes its node ID. Send, wake and watchdog delivery don't use this. */
+export function seatCommandRef(guard: SeatDeliveryGuard, ref: string): string {
+  if (guard.maybeTarget(ref)) return ref;
+  return new SeatStatusService({ rigRepo: new RigRepository(guard.db) }).logicalSeatNodeId(ref) ?? ref;
+}
+
 export class SeatStatusService {
   private rigRepo: RigRepository;
   private env: NodeJS.ProcessEnv;
   private nativeHome: string | undefined;
   private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
-  private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
+  private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode"> & Partial<Pick<AgentActivityStore, "latestUnsupersededProviderFailure">>;
   private seatActivity?: SeatActivityService;
+  /** The reaper's settings, read for an on_demand seat's line (a test seam; production reads the config). */
+  private readReaperSettings: () => SeatReaperSettings;
+  /** The seat reaper's latest decision for a seat (SeatReaperService.decisionFor), when the reaper runs here. */
+  private reaperDecision?: (nodeId: string) => { decision: string; at: number } | null;
 
   constructor(deps: { rigRepo: RigRepository; env?: NodeJS.ProcessEnv; compactionEnforcer?: SeatStatusService["compactionEnforcer"];
-    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService }) {
+    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService; readReaperSettings?: () => SeatReaperSettings;
+    reaperDecision?: (nodeId: string) => { decision: string; at: number } | null }) {
+    this.reaperDecision = deps.reaperDecision;
+    this.readReaperSettings = deps.readReaperSettings ?? (() => readSeatReaperSettings());
     this.activityStore = deps.activityStore;
     this.seatActivity = deps.seatActivity;
     this.compactionEnforcer = deps.compactionEnforcer;
@@ -138,6 +170,19 @@ export class SeatStatusService {
     // shell's HOME. Explicit test/environment inputs retain their own roots.
     this.nativeHome = deps.env === undefined ? homedir()
       : (process.platform === "win32" ? readPlatformEnv(deps.env, "USERPROFILE") : undefined) || readPlatformEnv(deps.env, "HOME");
+  }
+
+  /** An on_demand seat's line: whether it sleeps here now, from the settings and the reaper's recorded end. */
+  private onDemandLine(rigName: string | null | undefined, awakeNodeId: string | null): Pick<SeatStatus, "on_demand" | "on_demand_sleep" | "reaper_end" | "reaper_decision"> {
+    let end: string | null = null;
+    try {
+      end = (this.rigRepo.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton = 1").get() as { terminal_reason: string | null } | undefined)?.terminal_reason ?? null;
+    } catch { end = null; }
+    const sleep = onDemandSleep(rigName, this.readReaperSettings);
+    if (sleep === "on" && end) return { on_demand: true, on_demand_sleep: "reaper_stopped", reaper_end: end };
+    let decision: string | null = null;
+    try { decision = sleep === "on" && awakeNodeId ? this.reaperDecision?.(awakeNodeId)?.decision ?? null : null; } catch { decision = null; }
+    return { on_demand: true, on_demand_sleep: sleep, ...(decision ? { reaper_decision: decision } : {}) };
   }
 
   getStatus(seatRef: string): SeatStatusResult {
@@ -167,12 +212,22 @@ export class SeatStatusService {
     return { ok: true, status: this.projectStatus(ref, matches[0]!.entry) };
   }
 
+  /** The node a logical seat reference (pod.member@rig) names by this lookup; null for any other spelling, or
+   *  unless exactly that one logical seat matches. */
+  logicalSeatNodeId(seatRef: string): string | null {
+    const ref = seatRef.trim();
+    const parsed = parseSessionName(ref);
+    if (parsed.kind !== "canonical" || !parsed.member.includes(".")) return null;
+    const matches = this.findMatches(ref);
+    return matches.length === 1 && matches[0]!.entry.logicalId === parsed.member ? matches[0]!.entry.nodeId : null;
+  }
+
   getStatusByNodeId(nodeId: string): SeatStatusResult {
     const id = nodeId.trim();
     if (!id) return { ok: false, code: "seat_ref_required", message: "node ID is required", guidance: SEAT_LOOKUP_GUIDANCE };
     const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE n.id = ? AND r.archived_at IS NULL`).get(id) as { rig_id: string } | undefined;
-    const entry = row && this.entriesForRig(row.rig_id).find(candidate => candidate.nodeId === id);
+    const entry = row && this.entryForNode(row.rig_id, id);
     if (!entry) return { ok: false, code: "seat_not_found", message: `Node "${id}" not found in an active rig.`, guidance: SEAT_LOOKUP_GUIDANCE };
     return { ok: true, status: this.projectStatus(entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? entry.logicalId, entry) };
   }
@@ -215,7 +270,15 @@ export class SeatStatusService {
     if (!current) return null;
     const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE n.id = ? AND r.archived_at IS NULL`).get(current.nodeId) as { rig_id: string } | undefined;
-    return (row && this.entriesForRig(row.rig_id).find((entry) => entry.nodeId === current!.nodeId)) ?? null;
+    return (row && this.entryForNode(row.rig_id, current.nodeId)) ?? null;
+  }
+
+  private entryForNode(rigId: string, nodeId: string): NodeInventoryEntry | undefined {
+    const db = this.rigRepo.db;
+    const entry = getNodeInventoryEntry(db, rigId, nodeId);
+    return entry && this.seatActivity
+      ? attachTerminalActivityAndWork([entry], { db, seatActivity: this.seatActivity })[0]
+      : entry;
   }
 
   private entriesForRig(rigId: string): NodeInventoryEntry[] {
@@ -245,10 +308,12 @@ export class SeatStatusService {
       session_status: entry.sessionStatus,
       ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
       ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
+      ...(entry.onDemand ? this.onDemandLine(entry.rigName, entry.standbyStopped ? null : entry.nodeId) : {}),
       lifecycle_state: entry.lifecycleState,
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
       ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
       ...(entry.activityState !== undefined ? { activityState: entry.activityState } : {}),
+      ...this.providerFailureUnderLimit(entry),
       session_reason: entry.identityVerdict?.reason ?? null,
       startup_status: entry.startupStatus,
       occupant_lifecycle: entry.occupantLifecycle,
@@ -265,6 +330,20 @@ export class SeatStatusService {
     };
   }
 
+  /** #99: beside a held usage limit, the current sign-in or billing failure the rollup serves for it (servedUnderUsageLimit):
+   *  the occupant's last one no newer turn superseded, no older than the limit. Waiting for the reset won't fix it, so the
+   *  status carries it as the seat's activity. A question the oracle counts stays the activity, and a seat whose executor is
+   *  confirmed stopped has no activityState, so neither gets one. */
+  private providerFailureUnderLimit(entry: NodeInventoryEntry): { agentActivity?: NodeInventoryEntry["agentActivity"] } {
+    const state = entry.activityState;
+    if (!state?.usageLimit || state.needsInput.count > 0) return {};
+    try {
+      const failure = retainedProviderFailure(this.activityStore, { nodeId: entry.nodeId, sessionName: entry.canonicalSessionName,
+        runtime: entry.runtime, now: new Date() }, null);
+      return failure && providerFailureSinceLimit(failure, state.usageLimit, entry.runtime) ? { agentActivity: failure } : {};
+    } catch { return {}; }
+  }
+
   private permissionStopStatus(entry: NodeInventoryEntry): PermissionStopStatus {
     try {
       const observed = entry.canonicalSessionName ? this.activityStore?.getPermissionStopForNode(entry.nodeId, entry.canonicalSessionName) : undefined;
@@ -276,8 +355,8 @@ export class SeatStatusService {
 
   private refocusStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "refocus"> {
     if ((entry.runtime !== "claude-code" && entry.runtime !== "codex") || !entry.canonicalSessionName) return {};
-    // The same home the hook resolves (refocus.cjs).
-    const home = this.env.OPENRIG_HOME || path.join(this.env.HOME || "/tmp", ".openrig");
+    // The same home the hook resolves (refocus.cjs), by the shared rule.
+    const home = resolveOpenRigHome(this.env);
     return { refocus: readRefocusRecord(home, entry.canonicalSessionName, entry.resumeToken ?? null) };
   }
 
@@ -368,7 +447,8 @@ export class SeatStatusService {
     const autoModeStatus = (account?: PermissionAccount) => {
       const status = runtime === "claude-code" ? claudeAutoModeStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeAutoMode,
         account ? /--permission-mode auto\b/.test(account.nativeArgument ?? "") : undefined) : undefined;
-      return status ? { claudeAutoMode: status } : {};
+      const prompts = runtime === "claude-code" ? claudeDenyInsteadOfPromptingStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeDenyInsteadOfPrompting) : undefined;
+      return { ...(status ? { claudeAutoMode: status } : {}), ...(prompts ? { claudeDenyInsteadOfPrompting: prompts } : {}) };
     };
     // Each fact is read on its own, so one that can't be read doesn't hide the others.
     const store = new NativePermissionStore(this.rigRepo.db);
@@ -379,9 +459,23 @@ export class SeatStatusService {
     try { desired = store.read(nodeId); } catch (error) { errors.push((error as Error).message); }
     try { if (runtime) effective = store.resolve(nodeId, runtime); } catch (error) { errors.push((error as Error).message); }
     try { account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null); } catch (error) { errors.push((error as Error).message); }
-    return { selectionState: desired === undefined ? "unknown" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
+    // The mode Claude itself reports from this occupant's hooks: what the seat runs in, not what its launch asked for.
+    const claudeModeNow = runtime === "claude-code" ? latestClaudePermissionMode(this.rigRepo.db, nodeId) : null;
+    return { selectionState: desired === undefined ? "unknown" : isNewTeamAutoDefault(desired) ? "automatic" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
       nativeEffect: "unverified", ...(effective ? { effective } : {}), ...(account ? { account } : {}),
+      ...(claudeModeNow ? { claudeModeNow } : {}),
       ...(errors.length ? { error: errors.join("; ") } : {}), ...autoModeStatus(account) };
   }
 
+}
+
+/** Whether an on_demand seat of this rig sleeps now, from the reaper's settings: the flag alone doesn't make it sleep. */
+export function onDemandSleep(rigName: string | null | undefined, read: () => SeatReaperSettings = readSeatReaperSettings):
+  "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "unknown" {
+  let settings: SeatReaperSettings;
+  try { settings = read(); } catch { return "unknown"; }
+  if (!settings.enabled) return "seat_scale_off";
+  if (settings.observe) return "observe_only";
+  if (!rigName || rigName === "coordination" || settings.protectedRigs.includes(rigName)) return rigName ? "rig_protected" : "unknown";
+  return "on";
 }

@@ -98,12 +98,24 @@
       ],
       "category": null
     },
+    "decisions": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "development-team": {
       "edges": [
         "canonical",
         "spec"
       ],
       "category": "pods"
+    },
+    "digests": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
     },
     "dogfood": {
       "edges": [
@@ -154,6 +166,12 @@
       "category": "core"
     },
     "mission-slice-sop": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
+    "needs-notes": {
       "edges": [
         "plugin"
       ],
@@ -294,6 +312,12 @@
       ],
       "category": "core"
     },
+    "running-a-service": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "seat-continuity-and-handover": {
       "edges": [
         "plugin"
@@ -307,6 +331,13 @@
       "category": null
     },
     "session-source-fork": {
+      "edges": [
+        "canonical",
+        "spec"
+      ],
+      "category": "core"
+    },
+    "setting-up-urgent-texts": {
       "edges": [
         "canonical",
         "spec"

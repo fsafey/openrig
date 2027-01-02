@@ -148,6 +148,60 @@ describe("seat typing guard commands", () => {
     const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
     expect(JSON.parse(json.logs.join("\n")).nativeInput).toEqual(nativeInput);
   });
+  it("shows where each declared Codex tool hook stands, and what its timing can do (#5208)", async () => {
+    const row = { written: "yes", trusted: "no", enabled: "yes", inEffect: "unknown", detail: "Codex skips it until a person trusts it" };
+    const codexToolHooks = [{ resource: "guards", event: "PreToolUse", matcher: "Bash", command: "guard.sh", ...row },
+      { resource: "guards", event: "PostToolUse", command: "audit.sh", ...row }];
+    const paths: string[] = [];
+    // One fixture answers both reads: the status, and the hooks' own route.
+    const human = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ...STATUS, declaresCodexToolHooks: true, hooks: codexToolHooks } }, paths))
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(paths).toEqual(["/api/seat/status/dev-impl%40seat-rig", "/api/seat/codex-tool-hooks/dev-impl%40seat-rig"]);
+    expect(human.logs).toContain('Codex tool hook "guards" PreToolUse on "Bash" "guard.sh" (runs before the call and can stop it): written yes, trusted no, turned on yes, in effect unknown');
+    expect(human.logs).toContain('Codex tool hook "guards" PostToolUse "audit.sh" (runs after the call and can\'t prevent it): written yes, trusted no, turned on yes, in effect unknown');
+    expect(human.logs).toContain("  Codex skips it until a person trusts it");
+  });
+  // #99: a seat held at its usage limit says so, with its reset and when the limit was seen: pending, passed, not stated.
+  it.each([
+    ["pending", "2026-12-30T19:00:00.000Z", "Activity: usage limit (resets 2026-12-30 19:00Z); seen 2026-12-30T17:00:00.000Z"],
+    ["passed", "2026-12-30T19:00:00.000Z", "Activity: usage limit (reset 2026-12-30 19:00Z passed; not seen working since); seen 2026-12-30T17:00:00.000Z"],
+    ["unknown", null, "Activity: usage limit (reset not stated); seen 2026-12-30T17:00:00.000Z"],
+  ] as const)("names a held usage limit and its reset (%s) in human seat status, and serves it in JSON", async (reset, resetsAt, line) => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt, reset };
+    const activityState = { display: "unknown", needsInput: { count: 0, reason: null }, usageLimit };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);
+    const human = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain(line);
+    const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
+    expect(JSON.parse(json.logs.join("\n")).activityState.usageLimit).toEqual(usageLimit);
+  });
+  // A current sign-in or billing failure the daemon serves beside the held limit is the activity, since the reset won't fix it;
+  // the reset prints on its own line, and JSON carries both.
+  it.each([
+    ["provider_auth_error", "authentication_failed", "Activity: sign-in failed (provider_auth_error, authentication_failed); seen 2026-12-30T17:30:00.000Z; waiting for the usage limit's reset won't fix it"],
+    ["provider_billing_error", "billing_error", "Activity: billing failed (provider_billing_error, billing_error); seen 2026-12-30T17:30:00.000Z; waiting for the usage limit's reset won't fix it"],
+  ] as const)("names a %s served beside a held usage limit, with the reset on its own line", async (reason, raw, line) => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" };
+    const activityState = { display: "unknown", needsInput: { count: 0, reason: null }, usageLimit };
+    const agentActivity = { state: "unknown", reason, rawSubtype: raw, eventAt: "2026-12-30T17:30:00.000Z" };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, activityState, agentActivity } }, []);
+    const human = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain(line);
+    expect(human.logs).toContain("Usage limit: resets 2099-01-01 09:00Z; seen 2026-12-30T17:00:00.000Z");
+    expect(human.logs.join("\n")).not.toContain("Activity: usage limit");
+    const json = JSON.parse((await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined))).logs.join("\n"));
+    expect(json.agentActivity).toMatchObject({ reason });
+    expect(json.activityState.usageLimit).toEqual(usageLimit);
+  });
+  // A question the oracle counts shows as the activity; the held limit stays recorded and prints on its own line.
+  it("keeps a held usage limit on its own line beside a counted question in human seat status", async () => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" };
+    const activityState = { display: "needs-input", needsInput: { count: 1, reason: "permission_prompt" }, usageLimit };
+    const human = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ...STATUS, activityState } }, []))
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain("Activity: needs-input (permission_prompt)");
+    expect(human.logs).toContain("Usage limit: resets 2099-01-01 09:00Z; seen 2026-12-30T17:00:00.000Z");
+  });
   it("shows the served hook-review reason in human and JSON seat status", async () => {
     const activityState = { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } };
     const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);
@@ -163,8 +217,8 @@ describe("seat typing guard commands", () => {
       line: "Own permission prompts asked of (with openrig-core loaded): its work's return route, else no one" },
     { name: "a Claude Code seat with --deny", data: { runtime: "claude-code", runner: false, permissions_to: "deny" },
       line: "Own permission prompts asked of (with openrig-core loaded): no one: they stay in the terminal (--deny)" },
-    { name: "a Claude Code seat with a chosen person", data: { runtime: "claude-code", runner: false, permissions_to: "mike@external" },
-      line: "Own permission prompts asked of (with openrig-core loaded): mike@external" },
+    { name: "a Claude Code seat with a chosen person", data: { runtime: "claude-code", runner: false, permissions_to: "ada@external" },
+      line: "Own permission prompts asked of (with openrig-core loaded): ada@external" },
     { name: "a runner with no one chosen", data: { runtime: "codex", runner: true, permissions_to: null },
       line: "Runner permission requests answered by: the default person" },
     { name: "a runner with --deny", data: { runtime: "codex", runner: true, permissions_to: "deny" },
@@ -608,6 +662,66 @@ describe("rig seat status", () => {
     expect(output).toContain("Previous occupant: none");
   });
 
+  // A switch that ended without moving the seat stays readable in status, with why it ended, so its caller can follow it.
+  it("prints the seat's newest runtime switch with how it ended, even when it didn't move the seat", async () => {
+    const runtimeSwitch = { id: "sw1", phase: "abandoned", from: "claude-code", to: "claude-code", committed: false, startedAt: "2026-12-11T05:00:00.000Z",
+      attention: null, outcome: "The claude-code successor didn't confirm the handover in time, so it isn't shown able to carry on." };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtimeSwitch } }, []);
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+
+    const output = logs.join("\n");
+    expect(exitCode).toBeUndefined();
+    // A settled switch is history: no claim about who holds the seat, which the occupant fields above report.
+    expect(output).toContain("Runtime switch: claude-code -> claude-code (switch sw1, started 2026-12-11T05:00:00.000Z): abandoned");
+    expect(output).not.toContain("occupant holds the seat");
+    expect(output).toContain("  Outcome: The claude-code successor didn't confirm the handover in time, so it isn't shown able to carry on.");
+    expect(output).not.toContain("Needs attention");
+  });
+
+  // A recovery that couldn't find a pane settles the switch with its occupant unknown: status names no occupant for it.
+  it("prints a settled recovery with no pane found as history, and a finished switch the same way", async () => {
+    const recovered = { id: "sw2", phase: "abandoned", from: "claude-code", to: "codex", committed: false, startedAt: "2026-12-11T04:00:00.000Z", attention: null,
+      outcome: "Recovered after its deadline: no pane was found at the seat, so its occupant is unknown." };
+    const finished = { id: "sw3", phase: "finished", from: "claude-code", to: "codex", committed: true, startedAt: "2026-12-11T03:00:00.000Z", attention: null, outcome: null };
+    for (const [runtimeSwitch, line] of [
+      [recovered, "Runtime switch: claude-code -> codex (switch sw2, started 2026-12-11T04:00:00.000Z): abandoned"],
+      [finished, "Runtime switch: claude-code -> codex (switch sw3, started 2026-12-11T03:00:00.000Z): finished"],
+    ] as const) {
+      const { logs } = await captureLogs(async () => {
+        await makeCommand(makeDeps({ status: 200, data: { ...STATUS, runtimeSwitch } }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      });
+      const output = logs.join("\n");
+      expect(output).toContain(line);
+      expect(output).not.toContain("occupant holds the seat");
+      expect(output).not.toContain(", since ");
+    }
+  });
+
+  it("prints a switch still in progress with who holds the seat meanwhile", async () => {
+    const runtimeSwitch = { id: "sw4", phase: "preparing", from: "claude-code", to: "codex", committed: false, startedAt: "2026-12-11T06:00:00.000Z", attention: null, outcome: null };
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data: { ...STATUS, runtimeSwitch } }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+    expect(logs.join("\n")).toContain("Runtime switch: claude-code -> codex (switch sw4, started 2026-12-11T06:00:00.000Z): not committed; the claude-code occupant holds the seat, preparing");
+  });
+
+  it.each(["/topology/rigs/lab/seats/worker", null, undefined])("names only an actually added notes folder: %s", async folder => {
+    const data = { ...STATUS, permissions: { selectionState: "inherit", desired: null,
+      lastLaunchArguments: { value: "acceptEdits", ...(folder === undefined ? {} : { claudeNotesFolder: folder }) }, nativeEffect: "unverified" } };
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+    const lines = logs.filter(line => line.startsWith("Notes folder added at launch:"));
+    expect(lines).toEqual(folder ? [`Notes folder added at launch: ${JSON.stringify(folder)}`] : []);
+    const json = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]);
+    });
+    expect(JSON.parse(json.logs.join("\n")).permissions.lastLaunchArguments.claudeNotesFolder).toBe(folder);
+  });
+
   it("prints the planned permission account as planned, with its unknowns and the controls, in place of the old mode line", async () => {
     const account = {
       summary: "Next launch: --permission-mode acceptEdits, from OpenRig's team default (no policy or seat choice is recorded); OpenRig adds 2 allowances and asks before 1 lifecycle commands.",
@@ -629,6 +743,31 @@ describe("rig seat status", () => {
     expect(output).toContain("  Unknown: Whether the harness applies this is unverified until a launch.");
     expect(output).toContain('    rig seat set-permissions dev-impl@seat-rig --mode <mode> --reason "<why>"');
     expect(output).not.toContain("Permission mode for future launches");
+  });
+
+  it("prints the mode Claude's hooks reported alongside the planned account, as Manual for Claude's default", async () => {
+    const account = { summary: "Next launch: no permission flag, so Claude chooses its mode.", overrides: [], unknown: [], openRigAdds: { claudeAllow: [], claudeAsk: [], notes: [] }, controls: [] };
+    for (const [mode, shown] of [["auto", "Auto"], ["default", "Manual"]] as const) {
+      const deps = makeDeps({ status: 200, data: { ...STATUS, permissions: { selectionState: "inherit", desired: null, lastLaunchArguments: { value: "" }, nativeEffect: "unverified", account,
+        claudeModeNow: { mode, observedAt: "2026-01-01T12:00:00.000Z" } } } }, []);
+      const { logs } = await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      });
+      expect(logs.join("\n")).toContain(`Claude's mode now: ${shown} (reported by its hooks`);
+    }
+  });
+
+  it.each([false, true])("shows saved versus last-passed prompt handling with a permission account=%s", async withAccount => {
+    const claudeDenyInsteadOfPrompting = { saved: { state: "recorded", value: true }, lastLaunch: { state: "sent", value: false }, matchesLastLaunch: false,
+      notes: ["Last launch records what OpenRig passed, not native enforcement."] };
+    const account = { summary: "Next launch: no permission flag.", overrides: [], unknown: [], openRigAdds: { claudeAllow: [], claudeAsk: [], notes: [] }, controls: [] };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, permissions: { selectionState: "inherit", desired: null, lastLaunchArguments: null, nativeEffect: "unverified",
+      ...(withAccount ? { account } : {}), claudeDenyInsteadOfPrompting } } }, []);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+    expect(logs.join("\n")).toContain("Claude deny instead of prompting: saved=true; last launch=false");
+    expect(logs.join("\n")).toContain(claudeDenyInsteadOfPrompting.notes[0]);
   });
 
   it("prints the saved auto mode block against the last launch's, with its notes and warnings", async () => {
@@ -734,6 +873,33 @@ describe("rig seat status", () => {
     expect((await run({})).some(line => line.startsWith("Agent:"))).toBe(false);
   });
 
+  // An agent proven exited into its shell: the step is true for any seat. rig launch --plan shows the snapshot it would
+  // use, and --snapshot-id brings it back on its conversation (without it, a non-pod seat starts a new session).
+  it("names the stop, the launch plan and the snapshot launch for an agent that exited to its shell", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "codex", lifecycle_state: "running",
+      agent_liveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } } }, []);
+    const shown = (await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    })).logs;
+    expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
+      + "2026-11-27T12:15:30.000Z). "
+      + "To bring it back on its conversation: run rig snapshot seat-rig now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status dev-impl@seat-rig still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop dev-impl@seat-rig --reason \"<why>\", and rig launch seat-rig dev.impl --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows, or says what it would do instead (a seat set to relaunch_fresh starts a new one).");
+    expect(shown.join("\n")).not.toContain("rig seat restart");
+  });
+
+  // An adopted seat (origin=claimed) refuses rig seat stop: its exited line names rig unclaim instead, as its origin line does.
+  it("names rig unclaim, not stop and launch, for an adopted seat whose agent exited", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "claude-code", lifecycle_state: "running", origin: "claimed",
+      agent_liveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } } }, []);
+    const shown = (await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    })).logs;
+    expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
+      + "2026-11-27T12:15:30.000Z). It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim dev-impl@seat-rig "
+      + "(it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.");
+    expect(shown.join("\n")).not.toContain("rig seat stop dev-impl@seat-rig --reason");
+  });
+
   // #4443: a ready startup is the runtime; the conversation it was asked to resume is shown beside it until proven.
   it("shows an unproven conversation beside a ready startup, and says nothing when the daemon serves none", async () => {
     const run = async (extra: Record<string, unknown>) => {
@@ -744,8 +910,8 @@ describe("rig seat status", () => {
     };
     const shown = await run({ conversation_unverified: { since: "2026-12-04T15:00:20Z", detail: "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted." } });
     expect(shown).toContain("Startup: ready");
-    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the runtime is ready, but the conversation it was asked to "
-      + "resume isn't proven. A later match in Codex's own records marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
+    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the seat is running, but the conversation it was asked to "
+      + "resume isn't proven. A later proof of that conversation marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
     expect((await run({})).some(line => line.startsWith("Conversation:"))).toBe(false);
   });
 
@@ -1862,9 +2028,10 @@ describe("seat request deadlines (#260)", () => {
     expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_refused" });
   });
 
+  // set-model left this list: it waits for a restart already holding the seat, so it takes the restart's deadline.
   it.each([
     ["dry-run handover", [...HANDOVER, "--dry-run"]],
-    ["set-model", ["seat", "set-model", "dev-impl@seat-rig", "--model", "m", "--reason", "r", "--json"]],
+    ["set-effort", ["seat", "set-effort", "dev-impl@seat-rig", "--effort", "high", "--reason", "r", "--json"]],
   ])("%s keeps the 5 s default deadline", async (_name, argv) => {
     vi.useFakeTimers();
     const { deps } = slowClient(null, () => Response.json({}));
@@ -1894,6 +2061,27 @@ describe("seat request deadlines (#260)", () => {
 
 });
 
+
+describe("stopped-seat rename", () => {
+  afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });
+  it("previews without an apply id and sends a stable id and reason only on apply", async () => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, dryRun: true, willMutate: false } }, paths, bodies);
+    const preview = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--dry-run", "--json"]).then(() => undefined));
+    expect(preview.errors).toEqual([]);
+    expect(bodies).toEqual([{ source: "dev-impl@seat-rig", to: "build.impl", dryRun: true }]);
+    const applied = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--reason", "new role", "--rename-id", "rename-one", "--operator", "owner@seat-rig", "--json"]).then(() => undefined));
+    expect(paths).toEqual(["/api/seat/rename", "/api/seat/rename"]);
+    expect(bodies[1]).toEqual({ source: "dev-impl@seat-rig", to: "build.impl", dryRun: false, renameId: "rename-one", reason: "new role", operator: "owner@seat-rig" });
+    expect(applied.errors.join(" ")).toContain("--rename-id rename-one");
+    expect(JSON.parse(applied.logs.join("\n"))).toMatchObject({ ok: true });
+  });
+  it("refuses apply without a reason before sending anything", async () => {
+    const paths: string[] = [];
+    const output = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: {} }, paths)).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--json"]).then(() => undefined));
+    expect(paths).toEqual([]); expect(output.exitCode).toBe(1); expect(output.errors.join(" ")).toContain("--reason");
+  });
+});
 
 describe("#4265 checked handover", () => {
   const generation = "18e2bc3c-4498-49f1-bcdc-174ea8ea624c";

@@ -364,7 +364,9 @@ export interface CreateScopeAdvisory {
 
 export interface CreateScopeAdvisoryContext {
   verb: "handoff" | "handoff-and-complete";
-  tagSource: "inherited" | "explicit" | "unknown";
+  /** "mixed": the handoff named a place and kept the source item's place tags above it (keptFromSource). */
+  tagSource: "inherited" | "explicit" | "mixed" | "unknown";
+  keptFromSource?: string[];
   delivery?: "forwarded" | "in-process";
 }
 
@@ -476,7 +478,11 @@ export function toCreateScopeAdvisory(check: CreateScopeCheck, context?: CreateS
     ? "requested effective scope tags were inherited from the source item"
     : context.tagSource === "explicit"
       ? "requested effective scope tags came from explicit tags supplied on this handoff"
-      : "effective scope tag provenance is unknown";
+      : context.tagSource === "mixed"
+        ? `requested effective scope tags came from explicit tags supplied on this handoff, with ${
+          (context.keptFromSource ?? []).map((tag) => tag.replace(/[\x00-\x1f\x7f]+/g, "").trim()).join(", ") || "higher place tags"
+        } kept from the source item`
+        : "effective scope tag provenance is unknown";
   const message = advisory.message.replace(/^queue create/, `queue ${context.verb}`);
   return {
     ...advisory,
@@ -792,6 +798,10 @@ export interface WorkCandidateLookups {
 
 const MISSIONS_ON_HOST_LIMIT = 30;
 
+/** A lineage id kept qualified by its sender because it maps to no row of that sender here (#4658 follow-up):
+ *  `pushed:<host>:<id>` for a push, `pulled:<entry>:<id>` for a pull. */
+const QUALIFIED_LINEAGE_ID = /^(?:pushed|pulled):[^:]+:./;
+
 const BLOCK_SCALAR = new Set(["|", ">", "|-", ">-", "|+", ">+"]);
 
 /**
@@ -971,6 +981,14 @@ export function deriveWorkCandidates(
     }
     let found = false;
     for (const ancestorId of ancestry) {
+      // A lineage id kept qualified by its sender (routes/queue.ts) is also a valid local queue id; it is never the
+      // local row created with the same id. A row's own handoff link names a local row.
+      if (ancestorId !== row.handedOffFrom && QUALIFIED_LINEAGE_ID.test(ancestorId)) {
+        unknown.push({ qitemId, summary,
+          reason: `handoff ancestor ${ancestorId} is a qualified lineage id, not a local row here; no mission assumed` });
+        found = true;
+        break;
+      }
       const ancestor = lookups.getRow(ancestorId);
       if (!ancestor) {
         unknown.push({ qitemId, summary,

@@ -1,6 +1,8 @@
 import type { EventBus } from "./event-bus.js";
 import type { QueueRepository } from "./queue-repository.js";
 import { queueWaitsEnded, trackQueueWait } from "./queue-read-wait.js";
+import { lastMeaningfulTransitionMany } from "./queue-waiting.js";
+import { STREAM_INTAKE_TAG } from "./stream-intake.js";
 
 /** One row of new work, as the waiter needs it to decide and claim: never its body (read it with rig queue show). */
 export interface InboxWork {
@@ -26,18 +28,26 @@ export interface InboxWaitResult {
 }
 
 /** The seat's new work: pending rows addressed to it whose latest change is past the cursor, and the cursor now. One read
- *  of the queue's own tables, so a row and the cursor can't disagree. A claimed row is in progress, so it isn't new work. */
+ *  of the queue's own tables, so a row and the cursor can't disagree. A claimed row is in progress, so it isn't new work.
+ *  A change is what the wake ladder and the stuck sweep count as one (lastMeaningfulTransition): OpenRig's own delivery
+ *  bookkeeping on the row, such as a wake attempt's note, doesn't make unchanged work new again. */
 export function readInboxWork(repo: QueueRepository, seat: string, since: number | null): { items: InboxWork[]; cursor: number } {
   const db = repo.db;
   // The seat's current addresses, as list and claim read them, so work addressed to an attached seat's physical name counts.
   const addresses = repo.sessionAddresses(seat);
+  // Not deferred: getById's waiting view runs seat-activity arbitration, which can emit an event.
   return db.transaction(() => {
     const cursor = (db.prepare("SELECT COALESCE(MAX(transition_id), 0) AS id FROM queue_transitions").get() as { id: number }).id;
-    const ids = db.prepare(`
+    const pending = db.prepare(`
       SELECT q.qitem_id AS id FROM queue_items q
        WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) AND q.state = 'pending'
-         AND (? IS NULL OR COALESCE((SELECT MAX(t.transition_id) FROM queue_transitions t WHERE t.qitem_id = q.qitem_id), 0) > ?)
-       ORDER BY q.ts_created, q.qitem_id`).all(...addresses, since, since ?? 0) as Array<{ id: string }>;
+       ORDER BY q.ts_created, q.qitem_id`).all(...addresses) as Array<{ id: string }>;
+    let ids = pending;
+    if (since !== null) {
+      // Folded stream observations change inbox work without counting as a seat's progress.
+      const changed = lastMeaningfulTransitionMany(db, pending.map(({ id }) => id), { inboxIntakeTag: STREAM_INTAKE_TAG });
+      ids = pending.filter(({ id }) => (changed.get(id)?.id ?? 0) > since);
+    }
     // A row a transfer relinquished to another host stays pending here behind its fence, and a claim of it is refused
     // (qitem_fenced), so it isn't this seat's work, as dispatch doesn't count it either.
     const items = ids.flatMap(({ id }) => {
@@ -90,7 +100,7 @@ export function destinationReachability(repo: QueueRepository, seat: string, now
  *  for the next call. Already-pending work answers at once on a call with no cursor. It subscribes to queue changes before
  *  its first read, so work that lands between the read and the wait can't be missed, and it reads the queue itself, never
  *  an event's payload. An open wait is listening, not a pickup: the caller claims what it takes. */
-export function waitForInboxWork(repo: QueueRepository, bus: EventBus, seat: string, since: number | null, seconds: number,
+export function waitForInboxWork(repo: QueueRepository, bus: EventBus, seat: string | (() => string), since: number | null, seconds: number,
   signal: AbortSignal): Promise<InboxWaitResult> {
   // A daemon that's stopping answers with what's there now (answerOpenQueueWaits).
   if (queueWaitsEnded()) seconds = 0;
@@ -110,10 +120,11 @@ export function waitForInboxWork(repo: QueueRepository, bus: EventBus, seat: str
     const read = (timedOut = false) => {
       if (settled) return;
       try {
-        const { items, cursor } = readInboxWork(repo, seat, since);
+        const address = typeof seat === "string" ? seat : seat();
+        const { items, cursor } = readInboxWork(repo, address, since);
         if (items.length === 0 && !timedOut && seconds > 0) return;
         cleanup();
-        resolve({ seat, items, cursor, outcome: items.length ? "work" : "timeout", seconds });
+        resolve({ seat: address, items, cursor, outcome: items.length ? "work" : "timeout", seconds });
       } catch (error) { cleanup(); reject(error); }
     };
     unsubscribe = bus.subscribe((event) => { if ("qitemId" in event) read(); });

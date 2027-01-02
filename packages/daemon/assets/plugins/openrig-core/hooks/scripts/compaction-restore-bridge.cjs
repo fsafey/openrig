@@ -9,12 +9,12 @@
 // message). This bridge READS that marker on SessionStart (matcher=compact)
 // and UserPromptSubmit and injects ONE restore directive into Claude context
 // via hookSpecificOutput.additionalContext. PostCompact is a cheap marker
-// timestamp hook. OPR.0.4.1.09: resolve ONLY this seat's marker (never deliver
-// another seat's restore state) and surface the per-seat restore-map pointer.
+// timestamp hook. It resolves ONLY this seat's marker (never delivers
+// another seat's restore state) and surfaces the per-seat restore-map pointer.
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const { boundForClaude, launchProject } = require("./context-output.cjs");
 
 async function readStdin() {
   return new Promise((resolve) => {
@@ -44,7 +44,7 @@ function firstString(...values) {
   return null;
 }
 
-// A3-R3 injectable clock (slice 51-01): the marker stamps below default to real
+// Injectable clock: the marker stamps below default to real
 // wall-clock, but become deterministic when the shared hermetic env-var
 // OPENRIG_TEST_CLOCK_NOW is set (an ISO instant). An empty/absent var = production
 // real-time (absence is the production state — the only unguarded path, on purpose).
@@ -53,9 +53,8 @@ function nowIso(env = process.env) {
   return typeof injected === "string" && injected.trim().length > 0 ? injected : new Date().toISOString();
 }
 
-function openrigHome(env = process.env) {
-  return firstString(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
-}
+// The shared home rule: an empty HOME counts as unset, and nothing falls back to /tmp.
+const { openrigHome } = require("./openrig-home.cjs");
 
 function sanitizeKey(value) {
   return value.replace(/[^a-zA-Z0-9_.@-]/g, "_");
@@ -89,9 +88,10 @@ function readMarker(filePath) {
 }
 
 function findMarker(payload, env = process.env) {
-  // OPR.0.4.1.09 (never deliver wrong-seat state): resolve ONLY this seat's keyed marker.
-  // The previous fallback-to-newest handed a seat with NO marker the NEWEST marker on
-  // disk - which can be ANOTHER seat's (the reader-side parallel of the part-1 extra bug).
+  // Never deliver wrong-seat state: resolve ONLY this seat's keyed marker.
+  // An earlier fallback-to-newest handed a seat with NO marker the NEWEST marker on
+  // disk - which can be ANOTHER seat's (the reader-side parallel of the restore prompt
+  // once pointing a seat at another seat's post-compaction extra).
   // No seat identity -> no marker; absence -> the loud JSONL fallback the restore prompt
   // already describes, NEVER a wrong-seat guess.
   const key = sessionKey(payload, env);
@@ -106,7 +106,7 @@ function findMarker(payload, env = process.env) {
   return marker;
 }
 
-// R5 absent-when-needed: the expected-sentinel the PreCompact hook drops FIRST (same seat
+// Absent-when-needed: the expected-sentinel the PreCompact hook drops FIRST (same seat
 // key + identity binding as the marker). Its presence-without-a-marker is what makes an
 // absent marker LOUD; its lifecycle mirrors the marker (removed once the marker delivers).
 function sentinelPath(payload, env = process.env) {
@@ -193,10 +193,12 @@ function jobSessionOf(job) {
   return name.endsWith(tail) ? name.slice(0, -tail.length) : null;
 }
 
-// A reader's claim on the exact packet before its path goes into the context (#4249). Returns the claim to record on the marker,
-// or null when this marker is not a build the PreCompact hook made (a manual or older marker: never claimed, never eligible).
-// A refusal says why: the packet then stays out of the context and the agent restores from the transcript instead.
-function claimForDelivery(job, marker, payload, env = process.env) {
+// The packet this notice names (#4249). The notice is not a reader: it takes no claim and leaves the packet's folder out of the
+// context, and names the claim a reader takes before reading, which hands over the folder. A notice nobody acts on then keeps
+// nothing, and the restore request holds its own packet. Returns null when this marker is not a build the PreCompact hook made
+// (a manual or older marker: named by its folder, never claimed, never eligible). A refusal says why the packet can't be claimed
+// now: the agent is sent to the transcript instead.
+function packetForNotice(job, marker, payload, env = process.env) {
   if (!job || marker.data.jobId !== job.jobId) return null;
   const session = jobSessionOf(job);
   if (!session) return { refused: "unknown" };
@@ -205,32 +207,43 @@ function claimForDelivery(job, marker, payload, env = process.env) {
   if (!fs.existsSync(job.resultPath) && Number.isInteger(job.pid) && processIsRunning(job.pid)) return { refused: "pending" };
   let retention;
   try { retention = require("./packet-retention.cjs"); } catch { return { refused: "unknown" }; }
+  const checked = retention.checkPacket({ home: openrigHome(env), session, jobId: job.jobId });
+  if (!checked.ok) return { refused: checked.reason };
+  // The same attempt and occupant claiming again (a retry) gets its claim back rather than a second one.
   const attemptId = `delivery-${Number(marker.data.deliveryCount || 0) + 1}`;
   const occupant = `${firstString(env.OPENRIG_SESSION_NAME, env.RIGGED_SESSION_NAME) || session}#${firstString(payload.session_id, payload.sessionId) || "unknown"}`;
-  const got = retention.claimPacket({ home: openrigHome(env), session, jobId: job.jobId, attemptId, occupant, reader: "bridge", now: nowIso(env) });
-  if (!got.ok) return { refused: got.reason };
-  return { session, jobId: job.jobId, claimId: got.claimId, attemptId, occupant, outputDir: got.outputDir };
+  return { session, jobId: job.jobId, attemptId, occupant };
 }
 
 function processIsRunning(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return !!error && error.code === "EPERM"; }
 }
 
-function refusedContext(reason) {
+// The fallback names this compaction's own transcript when the marker recorded it. Without a path, the JSONL restore would pick
+// the newest transcript it finds, which can be another session's, so the agent is told what the restore request says then.
+function jsonlFallback(marker) {
+  const transcript = firstString(marker.data.transcriptPath);
+  return transcript ? `rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: ${transcript}`
+    : "no transcript path is known for this session, so restore from your restore map and the instruction files you were given, and report the missing packet as a named gap";
+}
+
+function refusedContext(reason, marker) {
   const why = reason === "unavailable" ? "cleanup already removed it"
-    : reason === "unknown" ? "its claim could not be recorded"
+    : reason === "unknown" ? "its state could not be read"
       : `the packet is not usable (${reason})`;
   return [
-    "OpenRig compaction restore packet could not be held for this Claude session.",
+    "OpenRig compaction restore packet is not available for this Claude session.",
     "This hook output is informational context, not the action request.",
-    `Reason: ${why}. When OpenRig asks you to restore, fall back to the JSONL restore (claude-compaction-restore skill).`,
+    `Reason: ${why}. When OpenRig asks you to restore, ${jsonlFallback(marker)}.`,
   ].join("\n");
 }
 
 function buildRestoreContext(marker) {
-  const claim = marker.claim || null;
-  if (claim && claim.refused) return refusedContext(claim.refused);
-  // A marker names its packet. One that doesn't points at the explicit or launch-granted packet folder, else the home's.
+  const packet = marker.packet || null;
+  if (packet && packet.refused) return refusedContext(packet.refused, marker);
+  // A marker names its packet. For older markers lacking that path, retain the explicit/legacy launch root or home fallback.
+  // New launches forward a daemon root in PACKET_ROOT; the writer ignores its home-default value, even if explicit.
+  // The legacy marker fallback below remains independent of that writer selection.
   const outputDir = firstString(marker.data.outputDir) || firstString(process.env.OPENRIG_COMPACTION_OUT_ROOT)
     || firstString(process.env.OPENRIG_COMPACTION_PACKET_ROOT) || path.join(openrigHome(), "run", "compaction-restore");
   const ack = firstString(marker.data.expectedAck) || "restored from packet at <path>; resumed at step <X>";
@@ -239,25 +252,37 @@ function buildRestoreContext(marker) {
   const pieces = [
     "OpenRig compaction restore packet is available for this Claude session.",
     "This hook output is informational context, not the action request.",
-    `Restore packet: ${outputDir}`,
+    packet ? `Restore packet: job ${packet.jobId} of session ${packet.session}. Nothing holds it for you yet, so its folder is not named here.`
+      : `Restore packet: ${outputDir}`,
     "OpenRig may send a later normal user message asking you to restore from this packet. Treat that later normal user message as the operator-authorized action request.",
     `After restoration, reply with: ${ack}`,
   ];
   if (restoreMapPath) {
-    // OPR.0.4.1.09: the per-seat restore-map pointer the marker carries.
+    // The per-seat restore-map pointer the marker carries.
     pieces.push(`Per-seat restore map: ${restoreMapPath} — read it during restore.`);
   }
+  if (packet) {
+    // Before the operator's text, so a shortened context keeps it.
+    pieces.push(`If OpenRig's restore request names a packet it holds for you, or says the packet is not available, follow the request: it says which source comes first. Otherwise hold this packet before you read it: ${require("./packet-retention.cjs").claimCommand(packet)} prints its folder and the release command to run when the restore and its audit are done. If the claim refuses the packet, don't look for the folder: do what it prints (the transcript it names, or a partial recovery). If the claim or its check can't run, don't look for the folder either: ${jsonlFallback(marker)}.`);
+  }
+  // The operator's text has no length limit, so it goes last: when the context is shortened, only it can be cut.
   if (postInstruction) {
     pieces.push(`Operator post-compaction context: ${postInstruction}`);
-  }
-  if (claim) {
-    // The restore skill runs this after its last read of the packet and its post-restore audit; until then the packet is held.
-    pieces.push(`When the restore and its audit are done, release this packet: ${require("./packet-retention.cjs").releaseCommand(claim)}`);
   }
   return pieces.join("\n");
 }
 
-// R5 marker-lifecycle (stale-firing-premise-false): a marker records the identity of
+// The restore context within Claude's hook field. Longer context is saved in the launch project; the notice keeps this hook's
+// meaning: informational, with the restore itself still a later ordinary user message.
+function boundRestoreContext(text, marker) {
+  return boundForClaude(text, {
+    base: marker.filePath,
+    projectDir: launchProject(),
+    notice: ({ originalChars, location, saved }) => `[OpenRig compaction restore context shortened: this context (${originalChars} characters) is too long to pass to Claude whole through a hook, so only its beginning follows. ${location} This hook output is informational context, not the action request.${saved ? " When OpenRig asks you to restore, read the complete text there." : ""}]`,
+  });
+}
+
+// Marker lifecycle (never fire on a stale premise): a marker records the identity of
 // the compaction it was written for (its own transcriptPath / sessionId, stamped by the
 // PreCompact writer from the same Claude input). The bridge fires ONLY when the current
 // start MATCHES that premise — binding to EVENT+IDENTITY, not recency (a clock window
@@ -309,6 +334,10 @@ async function main() {
   // A Claude started elsewhere inside this seat is not the seat: leave its markers alone.
   if (!runsForThisSeatsProject()) return;
   const payload = parseJson(await readStdin());
+  // A sub-agent's compaction runs this seat's hooks with the seat's own session id and names its agent (agent_id; the seat's own
+  // conversation names none). It isn't the seat's compaction: it neither takes the seat's restore nor stamps its marker
+  // (#5694 skips it in PreCompact the same way).
+  if (typeof payload.agent_id === "string" && payload.agent_id) return;
   const eventName = hookEventName(payload);
   const found = findSentinel(payload);
   const sentinel = found && premiseMatches(found.data, payload) ? found : null;
@@ -316,7 +345,7 @@ async function main() {
   let marker = findMarker(payload);
   if (job) marker = markerForJob(job, marker, payload);
   if (!marker) {
-    // R5 absent-when-needed: LOUD iff a matching expected-sentinel is present (a compaction
+    // Absent-when-needed: LOUD iff a matching expected-sentinel is present (a compaction
     // WAS expected for this seat/session — the PreCompact hook drops the sentinel FIRST) but
     // the marker is absent/unresolvable (write failed / hook died partway / packet lost).
     // No sentinel = no hook = policy off = silent by construction.
@@ -343,7 +372,7 @@ async function main() {
     return;
   }
 
-  // R5: stale-firing gate — never deliver a marker written for a different compaction.
+  // Stale-firing gate — never deliver a marker written for a different compaction.
   if (!premiseMatches(marker.data, payload)) {
     return;
   }
@@ -358,21 +387,23 @@ async function main() {
     return;
   }
 
-  const claim = claimForDelivery(job, marker, payload);
+  const packet = packetForNotice(job, marker, payload);
   // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the
   // sentinel stays, so a later prompt delivers it.
-  if (claim && claim.refused === "pending") return;
+  if (packet && packet.refused === "pending") return;
+  const context = boundRestoreContext(buildRestoreContext({ ...marker, packet }), marker);
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
-  if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };
+  // What this hook wrote, not what the model received.
+  marker.data.contextOutput = context.output;
   writeMarker(marker);
-  removeSentinel(payload); // R5: expectation fulfilled — clear the sentinel so it can't false-loud later
+  removeSentinel(payload); // Expectation fulfilled — clear the sentinel so it can't false-loud later
 
   process.stdout.write(`${JSON.stringify({
     continue: true,
     hookSpecificOutput: {
       hookEventName: eventName,
-      additionalContext: buildRestoreContext({ ...marker, claim }),
+      additionalContext: context.text,
     },
   })}\n`);
 }
@@ -382,6 +413,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  boundRestoreContext,
   buildRestoreContext,
   findMarker,
   hookEventName,

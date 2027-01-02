@@ -2,35 +2,49 @@
 
 ## Current runtime
 
-The foundation targets the **0.7.32** fork build. Upstream now handles verified
+Foundation is the local installation behind the `rig` command on this Mac. Its daemon, saved teams and database are separate from the Git checkout.
+
+The foundation targets the **0.8.7** fork build. Upstream now handles verified
 Codex descendants, process start checks, move preconditions, Codex resume and
 fork directories, Pi and OMP executable selection, Pi resume, and Codex hook
 choices. This fork also honors audited directory moves when restoring older
 snapshots and recognizes exact unlabeled Codex JSON relays from this installation.
 
-Check `rig-foundation daemon status` for the service state. After installation,
-`rig-foundation --version` prints `0.7.32 (<commit>)`, naming the
-fork commit it was built from. Build and install it from a clean worktree at that
-commit, never from a working checkout:
+### Build a local snapshot
+
+Start in a clean sibling worktree at the chosen commit. Use the [fork update procedure](../local-ci.md#sync-upstream) to bring in upstream changes. A main-branch snapshot can share the version of the last published release. Use the npm workspace archive for local installs. The separate `pack:release` command checks for a new release version before publishing.
 
 ```sh
-export PATH=/opt/homebrew/opt/node@22/bin:$PATH
-npm ci && npm run pack:release -- "$out"
-npm install --global --prefix "$HOME/.local/share/openrig/0.7.32-fork-<commit>" "$out"/<cli tarball>
+set -e
+export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+test -z "$(git status --porcelain)"
+commit=$(git rev-parse --short=9 HEAD)
+version=$(node -p 'require("./packages/cli/package.json").version')
+out=$(mktemp -d)
+prefix="$HOME/.local/share/openrig/$version-fork-$commit"
+test ! -e "$prefix"
+npm ci
+npm run build:package
+npm pack --workspace packages/cli --ignore-scripts --pack-destination "$out"
+npm install --global --prefix "$prefix" "$out/openrig-cli-$version.tgz"
+"$prefix/bin/rig" --version
 ```
 
-`$HOME/.local/bin/rig-foundation` keeps the wrapper shown below with that prefix;
-port, homes and environment are unchanged. To switch builds: run
-`rig-foundation daemon stop` until it confirms `Daemon stopped`, copy the database
-with its `-wal` and `-shm` files and the current wrapper to a dated folder under
-`$HOME/.local/state`, point the wrapper at the new prefix, then start it with
-`rig-foundation daemon start --no-kernel`. To roll back, stop the daemon and put
-the saved wrapper back. Earlier prefixes (including 0.7.22) remain, but a
-database a newer release migrated is not established on an older one, so a
-rollback across releases also restores that release's database backup. Every
-upstream release needs a fork sync before the next build. Check
-`rig <command> --help` on the installed binary before reusing a command from the
-sections below.
+### Switch builds
+
+Verify that the installed version matches the commit and that the service has no active work. Preserve the existing wrapper's home, port and environment. Check `rig-foundation daemon status` and stop a running service only with authorization. Confirm it is stopped before copying the database, its `-wal` and `-shm` files when present, the wrapper and affected configuration to a private dated folder under `$HOME/.local/state`. Verify the backup and rehearse migrations on a separate copy. Check the new CLI's setup dry run and the [machine changes](../../../README.md#what-openrig-changes-on-your-machine).
+
+With startup and migration approved, change both installation paths in the wrapper to the new prefix. Start from the durable workspace.
+
+```sh
+cd "$HOME/Project/openrig-foundation-workspace"
+rig-foundation daemon start --no-kernel --host 127.0.0.1 --port 18764
+rig-foundation daemon status
+rig-foundation ps --nodes -A --include-archived --json
+rig-foundation queue list -a -A --limit 5000 --json
+```
+
+Check the daemon commit, database integrity and inventory against the backup. For rollback, stop the daemon, preserve any new work, and restore the previous wrapper and matching database files together. Older releases may be unable to open a migrated database.
 
 ## October 2026 pilot (historical)
 

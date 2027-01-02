@@ -60,24 +60,44 @@ how far down the list they go.
 | **High-context** | orchestrators, planners, advisors, leads: any seat that makes product, scope or routing decisions | Tier 1 and Tier 2, to about **200k** of real context |
 
 The tiers are **real context added by the restore**, on top of what the compaction summary leaves (about 60k).
-These budgets assume a context window of about 1M tokens; on a smaller window, scale them to about 10% and
-20% of it. File size is a poor guide to that cost: in OpenRig's own runs, real context grew 1.7 to 2 times the bytes ÷ 4 estimate,
+All budgets and ranked-list targets in this skill use a 1M-token reference window. Scale them from the
+**effective compaction window**: the token budget at which Claude or OpenRig starts compaction, whichever
+comes first, capped by the model's context window. Default and high-context reads are about 10% and 20%
+of that budget, plus the inherited summary. For example, if OpenRig's managed threshold is 80% of Claude's
+750k auto-compaction window, use 600k: about **60k / 120k added reads**. If compaction starts at 750k instead,
+use about **75k / 150k**, even if the model reports 1M. Apply a managed percentage to the window its usage
+reading measures, not automatically to the model maximum.
+Record that window and threshold calculation in the map before compaction; use the recorded values after
+restore rather than inferring the window from the new, low-usage sample. `rig compact-plan --json` may
+report `thresholdRoom` as unknown below its minimum percentage for window estimation; that does not
+invalidate a previously verified window or its separate `estimatedUsedTokens` checkpoint. If the token
+checkpoint is unavailable too, record that gap instead of treating a missing reading as zero.
+Scale the bytes ÷ 4 targets by the same factor. File size is a poor guide to that cost: in OpenRig's own runs,
+real context grew 1.7 to 2 times the bytes ÷ 4 estimate,
 because of line numbers on reads, tool output and your own reasoning. So rank to about **50k of bytes ÷ 4 for
 Tier 1** and about **100k for Tier 2**, and check real usage at each checkpoint with
 `rig compact-plan --json` (your seat's `estimatedUsedTokens`).
+If an inherited map was sized for a larger window, recalculate its cumulative ranked-list targets and
+redraw the class's tier line for the effective window before reading the listed sources. Keep the remaining
+entries as lookups, and record the old and adjusted boundary in the read-depth audit. The restore and audit
+steps below use that adjusted line; an old 1M tier label does not require reading past the scaled budget.
 
 Tier 2 buys **width, not depth**: more sources, more connections, more of the mission's history and the wider
 worlds, not the same files read more fully. Choose your class from your role (`rig whoami --json`). A per-seat
 instruction file or your own map can name the class explicitly, and that overrides the role default. In both
 classes, transcripts and the session JSONL appear only as targeted line ranges, never as whole files.
 
-If there is no ranked list (no preparation turn happened), use this default order. Default seats stop at about
-100k of real context:
+If no usable effective compaction window is recorded (no map, or an older map without that information),
+continue the prescribed restore steps and mark the scaled read budget `unknown` in the read-depth audit.
+Do not guess a window or present the 1M reference figures as this seat's scaled estimate. The ranked list,
+or the fallback below when there is no ranked list, still supplies the source order.
+
+If there is no ranked list (no preparation turn happened), use this default order. Default seats read:
 1. the post-compaction world profile;
 2. the mission or slice `SPEC.md` and `NOTES.md`;
 3. rows you hold.
 
-High-context seats then add, to about 200k:
+High-context seats then add:
 1. the full System World install;
 2. the full Project World, public and private;
 3. the mission's `PROGRESS.md` and recent returns;
@@ -100,9 +120,13 @@ You are about to lose every connection you have built. Spend this turn making th
    compaction folder ignores itself in Git because maps hold private working context. Unknown or
    unwritable launch directories retain the instance-home fallback named in the request; it may need
    permission if outside your working directories. When there is **no named path**, use your durable seat
-   folder instead: `<topology root>/rigs/<rig>/seats/<seat>/RESTORE-MAP-<UTC yyyymmdd-hhmm>.md`, derived
-   from `rig whoami --json` and `rig config get topology.root`. **Run `date -u` for the timestamp and every
+   folder instead: `<topology root>/rigs/<rig>/seats/<seat>/RESTORE-MAP-<UTC yyyymmdd-hhmm>.md`, where `<seat>` is the part
+   of your session name before `@` (not your logical id), derived from `rig whoami --json` and `rig config get topology.root`. **Run `date -u` for the timestamp and every
    time you write in the map. Do not estimate times**: an estimated time can land before events it describes.
+   Transcript extracts, copied instructions and saved hook text in the project's `.openrig/compaction` can contain
+   private text or credentials and grow large. Git ignore does not exclude this folder from Docker builds,
+   sync or archives; configure those tools' exclusions. For the person, see
+   `$OPENRIG_HOME/reference/agent-startup-guide.md`, section “Private Claude compaction files”.
 3. **Open the map with a summary** of 10 to 20 lines: who you are, what you hold, what mattered in this
    window, what is next and who authorizes it, and any hold in force. **Publish that summary as your seat
    recap** too: save it, plus a line naming the map's path, to a file and run
@@ -145,7 +169,9 @@ You are about to lose every connection you have built. Spend this turn making th
    - **The first entry** is the post-compaction world profile, with its size from
      `rig context profile … --json` (`totalEstimatedTokens`).
    - **Tier lines:** keep a running bytes ÷ 4 total, draw the Tier 1 line at about 50k (about 100k of real
-     context), and continue to about 100k for Tier 2 (about 200k real).
+     context), and continue to about 100k for Tier 2 (about 200k real). Record the effective compaction
+     window and threshold calculation beside these lines, and scale these reference targets to that window
+     (see "Two restore classes").
    - **Rank for connections.** Prefer the entry that connects the most other things you need, and choose a
      section that explains how things fit over a long file of detail you can look up later.
 6. **Link the chain.** Name the previous restore map (and its `RESTORED` note, if one exists) so a later
@@ -181,8 +207,10 @@ is not a restore request.
    mission decisions and per-seat instructions. A hold you verified as live, a release order or an operator's own
    restore map overrides the default order below for the work it covers; do the unaffected work. Before any write, also run
    `rig whoami --json` and `rig queue whoami`.
-2. **Name your class and state its read budget** before reading (see "Two restore classes"), with a
-   checkpoint at each step below. The budget exists so that the restore leaves room for the work it was
+2. **Name your class** before reading (see "Two restore classes"). State its scaled read budget after
+   reading the map's recorded window and threshold calculation in step 4, before following its ranked
+   list in step 5. With no map, use the fallback guidance under "Two restore classes". Check real usage
+   at each step below. The budget exists so that the restore leaves room for the work it was
    restored to do. Step 5 takes a high-context seat to its Tier 2 line; the extra sources under "Two restore classes" apply only
    when there is no ranked list.
 3. **Re-enter the world.** Load the post-compaction world profile your instance provides. Find it with
@@ -207,10 +235,20 @@ is not a restore request.
    the gap and ask its owner to resolve it. Keep the action that source governs pending, and continue the work it doesn't.
 6. **Use the packet and the JSONL as lookups**, not as reading lists: go to a specific line range when a
    specific question needs it. The packet's `restore-instructions.md` and `touched-files.md` help find
-   things the map does not cover.
-7. **If there is no map** (the preparation turn did not happen), fall back to the packet: read
-   `restore-instructions.md`, then the most recent unique narrative, tail first, within the budget; and say in
-   your report that you restored without a map.
+   things the map does not cover. Hold the packet before your first lookup in it, here or in step 7. If the restore
+   request says the packet is not available, do what it says instead: don't claim or read the packet. A restore request
+   that names a held packet holds it for you. Otherwise run the `rig compaction-packets claim ...` the hook context
+   gave. With only a restore-pending marker that has a `jobId`, run `rig compaction-packets claim --session <the
+   marker's file name without .json> --job <its jobId> --occupant <your seat>`. A marker without a `jobId` can't be
+   claimed: read the folder it names as before. If the claim refuses the packet, don't read it: rebuild from the
+   transcript the claim names, or report a partial recovery when it names none. If the claim or its check can't run,
+   don't read the packet either: rebuild from your own transcript (the marker's `transcriptPath`), and if there is
+   none, restore from your map and instruction files and report the missing packet as a named gap.
+7. **If there is no map** (the preparation turn did not happen), take the sources in the order the restore request
+   gives; it can put the transcript rebuild ahead of an earlier packet it holds as a lookup only. When it gives none
+   and step 6 lets you read the packet, fall back to the packet: read `restore-instructions.md`, then the most recent
+   unique narrative, tail first, within the budget. Otherwise use the source step 6 names and report the missing
+   packet. Either way, say in your report that you restored without a map.
 8. Reply with the sentence the restore request asks for, normally
    `restored from packet at <path>; resumed at step <X>`, naming the map you used. When no packet exists, give
    the map's path as `<path>` and say that you restored from the map.
@@ -239,8 +277,11 @@ The audit message asks for a read-depth table and tells you not to conserve toke
    - the connections you could not rebuild, and where you would look;
    - the next authorized step and who authorizes it. If a hold you verified as live covers it, wait on that; do the unaffected work.
 
-4. **Release the packet you were holding.** The restore request, and the hook context before it, may hold the
-   packet for you and give a `rig compaction-packets release ...` command (one per hold). Run each, after the audit
+4. **Release the packet you were holding.** The restore request may hold the packet for you and give a
+   `rig compaction-packets release ...` command. The hook context before it holds nothing: it names the packet and a
+   `rig compaction-packets claim ...` command, which holds it and prints its folder and release command. Use that only
+   when the request holds no packet for you and doesn't say the packet is unavailable, and before you read it (step 6
+   says how to claim from the restore-pending marker alone). Run each release (one per hold), after the audit
    and after your last lookup in the packet, never earlier: a released packet can be removed by an operator's
    packet limit. Run it exactly as given; it is bound to your attempt and occupant, and another seat's hold is not yours to
    release. If a release fails or you cannot run it, say so in the reconnect note and go on: an unreleased
@@ -253,6 +294,8 @@ The audit message asks for a read-depth table and tells you not to conserve toke
 The next restore map links this note, which keeps the chain unbroken.
 
 ## Then resume
+
+Before resuming older work, apply [queue-handoff's receiver check](../queue-handoff/SKILL.md#before-resuming-older-or-parked-work); when that skill is unavailable, use `refocusing`'s inline rule; a missing skill is not a stop.
 
 Resume the outcome selected by the user's current instructions, standing duties and assigned work. Use existing
 task records, decisions and your recap to recover the next useful action, remaining constraints and evidence

@@ -26,8 +26,8 @@ import {
   isPerSeatRoleGuidance,
   isPerSeatRoleStartupFile,
 } from "./managed-blocks.js";
-import { decideManagedBlock, pruneKeptManagedBlock, recordManagedBlockWrite, type ManagedBlockRecords } from "./managed-block-records.js";
-import { resolveConcreteHint } from "./runtime-adapter.js";
+import { decideManagedBlock, managedBlockBodyHash, pruneKeptManagedBlock, recordManagedBlockWrite, type ManagedBlockRecords } from "./managed-block-records.js";
+import { resolveConcreteHint, type NodeBinding, type RuntimeAdapter } from "./runtime-adapter.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
 import type { NodeStartupSnapshot } from "./types.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "./seat-skill-storage.js";
@@ -66,6 +66,13 @@ export function seatGuidanceFile(
   return fileName ? nodePath.join(cwd, fileName) : null;
 }
 
+/** #4547: the guidance file a Claude startup context records: the destination its launch selected, or null (follow the rig
+ *  setting) when the rig setting names that same file at the write. A start and a seat move both record it this way. */
+export function claudeContextGuidanceFile(cwd: string, selected: string | undefined, rigSetting: string | null): string | null {
+  const file = seatGuidanceFile("claude-code", cwd, selected)!;
+  return file === seatGuidanceFile("claude-code", cwd, rigSetting) ? null : file;
+}
+
 export type LinkInfo = (path: string) => { link: boolean; nlink: number } | null;
 
 /** An lstat of a path: whether it's a symlink and its hard-link count, or null when it doesn't exist. */
@@ -98,6 +105,26 @@ export function recordedGuidanceFile(db: Pick<Database.Database, "prepare">, nod
  *  legacy form, read as the writer reads it (`findManagedBlocks`). For reporting an installed file. */
 export function hasCompleteGuidanceBlock(content: string, blockId: string): boolean {
   return findManagedBlocks(content, blockId).blocks.length > 0;
+}
+
+/** An OMP seat's managed guidance is its own agent folder's AGENTS.md, and which folder follows the seat's storage
+ *  (omp-seat-location.ts): a switch's successor writes into its staging folder, and a later restore's new tenure runs in
+ *  the canonical one. The saved choice is reconciled with the folder the restored launch runs in, by the adapter's own
+ *  answer for its binding once that tenure is registered, so the repair before a resume, the startup replay and the check
+ *  after the launch use the file the process reads. An answer of no file is the repository's AGENTS.md (the folder or its
+ *  AGENTS.md is a link), so the saved staging file is dropped. Another runtime, a saved repository choice, or a failed
+ *  answer keeps the saved choice; while the successor is still current the answer is its staging file, which its teardown
+ *  uses. */
+export async function locatedGuidanceContext(ctx: NodeStartupSnapshot | null, adapter: Pick<RuntimeAdapter, "guidanceFileFor"> | undefined,
+  binding: NodeBinding | undefined): Promise<NodeStartupSnapshot | null> {
+  if (!ctx?.guidanceFile || ctx.runtime !== "omp-tui" || !binding || !adapter?.guidanceFileFor) return ctx;
+  let file: string | null;
+  try { file = (await adapter.guidanceFileFor(binding)).file; } catch { return ctx; }
+  if (file === ctx.guidanceFile) return ctx;
+  if (file) return { ...ctx, guidanceFile: file };
+  const repository: NodeStartupSnapshot = { ...ctx };
+  delete repository.guidanceFile;
+  return repository;
 }
 
 /** The guidance file a seat's managed blocks live in, and the blocks it should hold on restore. */
@@ -219,6 +246,9 @@ export function missingGuidanceBlocks(guidance: SeatGuidance, fs: Pick<ManagedBl
 export interface GuidanceRepair {
   /** Blocks put back from their saved source. */
   restored: string[];
+  /** Of `restored`, the blocks put back with other text than OpenRig's record says it last wrote there: their source
+   *  changed since (seat-freshness tells the seat). A block with no record isn't counted. */
+  restoredChanged: string[];
   /** Blocks still missing, each with the reason. */
   gaps: string[];
   /** #2456: blocks OpenRig wrote whose source changed since, replaced with the source's current text. */
@@ -228,6 +258,17 @@ export interface GuidanceRepair {
    *  they are. A block written whose record wasn't saved is named here too (`guidance_block_record_not_saved`), and so are
    *  a kept block's removed repeats (`guidance_block_copies_removed`). */
   kept: string[];
+  /** Of `kept`, what a seat is told (seat-freshness): a block kept because someone edited it counts only when OpenRig's
+   *  own text for it moved since OpenRig last wrote it, so the seat lacks today's text; one kept for another reason counts. */
+  keptBehind: string[];
+}
+
+/** Whether OpenRig's text for a block moved since it last wrote it there: the source differs from the recorded write. */
+function openRigTextMoved(records: ManagedBlockRecords, targetPath: string, blockId: string, source: string): boolean {
+  try {
+    const recorded = records.get(targetPath, blockId);
+    return recorded === undefined || recorded !== managedBlockBodyHash(source);
+  } catch { return true; }
 }
 
 const KEPT_GUIDANCE_PREFIXES = ["guidance_block_edited: ", "guidance_block_may_be_stale: ", "guidance_block_record_unreadable: ",
@@ -271,7 +312,7 @@ export function restoreMissingGuidance(guidance: SeatGuidance, fs: ManagedBlockM
 }
 
 function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair {
-  const repair: GuidanceRepair = { restored: [], gaps: [], refreshed: [], kept: [] };
+  const repair: GuidanceRepair = { restored: [], restoredChanged: [], gaps: [], refreshed: [], kept: [], keptBehind: [] };
   let states: Map<string, BlockState>;
   let existing: string | null;
   try {
@@ -281,7 +322,7 @@ function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps
     repair.gaps.push(`could not read ${guidance.targetPath}: ${(err as Error).message}`);
     return repair;
   }
-  const toWrite: Array<{ blockId: string; content: string; refresh?: true }> = [];
+  const toWrite: Array<{ blockId: string; content: string; refresh?: true; changed?: true }> = [];
   for (const item of guidance.items) {
     const state = states.get(item.blockId);
     if (state === "complete") {
@@ -298,7 +339,10 @@ function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps
       }
       // #2456: the same decision every adapter's guidance write makes; an exact resume and a handover keep an unrecorded block.
       const decision = decideManagedBlock(existing ?? "", item.blockId, source, records, guidance.targetPath, { unrecorded: "keep", sourcePath: item.sourcePath });
-      if (decision.note) repair.kept.push(decision.note);
+      if (decision.note) {
+        repair.kept.push(decision.note);
+        if (decision.standing !== "edited" || openRigTextMoved(records, guidance.targetPath, item.blockId, source)) repair.keptBehind.push(decision.note);
+      }
       if (decision.write && decision.standing !== "current") {
         toWrite.push({ blockId: item.blockId, content: source, refresh: true });
         continue;
@@ -321,7 +365,11 @@ function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps
         repair.gaps.push(`${item.blockId}: its source ${item.sourcePath} no longer exists`);
         continue;
       }
-      toWrite.push({ blockId: item.blockId, content: fs.readFile(item.sourcePath) });
+      const content = fs.readFile(item.sourcePath);
+      // Read before the write records the new text: whether OpenRig last wrote other text for this block here.
+      let recorded: string | undefined;
+      try { recorded = records?.get(guidance.targetPath, item.blockId); } catch { recorded = undefined; }
+      toWrite.push({ blockId: item.blockId, content, ...(recorded !== undefined && recorded !== managedBlockBodyHash(content) ? { changed: true as const } : {}) });
     } catch (err) {
       repair.gaps.push(`${item.blockId}: ${(err as Error).message}`);
     }
@@ -343,6 +391,7 @@ function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps
       if (!mergeManagedBlock(fs, guidance.targetPath, block.blockId, block.content, { warnings: repair.gaps })) continue;
       if (records) recordManagedBlockWrite(records, guidance.targetPath, block.blockId, block.content, repair.kept);
       (block.refresh ? repair.refreshed : repair.restored).push(block.blockId);
+      if (!block.refresh && block.changed) repair.restoredChanged.push(block.blockId);
     } catch (err) {
       repair.gaps.push(`${block.blockId}: ${(err as Error).message}`);
     }
@@ -378,7 +427,11 @@ export function putBackSeatGuidance(input: {
   fs: ManagedBlockMergeFsOps;
   linkInfo: LinkInfo;
   records?: ManagedBlockRecords;
-}): { notes: string[]; startedWithoutRequired: string[]; codexGuidanceBytes?: number } {
+}): { notes: string[]; startedWithoutRequired: string[]; codexGuidanceBytes?: number;
+  /** What the repair did, for a caller that tells the seat (seat-freshness): the guidance file, the blocks now holding other
+   *  text than OpenRig last wrote there (refreshed, or put back from a changed source), and the notes for the blocks kept as
+   *  they are. Absent when nothing was repaired. */
+  repair?: { targetPath: string; updated: string[]; kept: string[] } } {
   let guidance: SeatGuidance | null;
   try {
     guidance = seatGuidance(input.startupCtx, input.cwd, input.claudeManagedBlockFile, input.fs.exists, input.fs.readFile);
@@ -403,9 +456,10 @@ export function putBackSeatGuidance(input: {
   if (linked) return { notes: [...notes, `${linked} is now a link, so nothing was put back in ${guidance.targetPath}`], startedWithoutRequired: withoutRequired() };
   if (guidance.items.length === 0) return { notes, startedWithoutRequired: [] };
   const repair = restoreMissingGuidance(guidance, input.fs, input.records);
-  if (repair.restored.length > 0) notes.push(`put back missing blocks ${repair.restored.join(", ")} in ${guidance.targetPath} from their current source files`);
+  if (repair.restored.length > 0) notes.push(`OpenRig put back ${repair.restored.length} missing startup block${repair.restored.length === 1 ? "" : "s"} (${repair.restored.join(", ")}) in ${guidance.targetPath}`);
   if (repair.refreshed.length > 0) notes.push(`refreshed blocks ${repair.refreshed.join(", ")} in ${guidance.targetPath} from their current source files`);
   return { notes: [...notes, ...repair.kept, ...repair.gaps], startedWithoutRequired: withoutRequired(),
+    repair: { targetPath: guidance.targetPath, updated: [...repair.refreshed, ...repair.restoredChanged], kept: repair.keptBehind },
     ...(input.startupCtx?.runtime === "codex" && input.cwd && nodePath.resolve(guidance.targetPath) === nodePath.resolve(input.cwd, "AGENTS.md")
       ? { codexGuidanceBytes: repair.writtenBytes } : {}) };
 }

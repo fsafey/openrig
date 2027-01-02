@@ -8,11 +8,42 @@ import { reportTmuxServerLimit, tmuxServerStartCommand } from "@openrig/daemon/t
 import { encodeTmuxViewerProof, parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, qualifiesTmuxViewer, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "@openrig/daemon/terminal-viewer-guard";
 import { DaemonTimeoutError, terminalAuthHeaders, type DaemonClient } from "./client.js";
 import { shellQuote } from "./cross-host-executor.js";
+import { ConfigStore } from "./config-store.js";
 import { prepareHerdrLaunchConfig } from "./herdr-launch-config.js";
-import { assertLocalTmux, isLocalTmuxHost, readTmuxServerArgs } from "./tmux-attachment.js";
+import { assertLocalTmux, isLocalTmuxHost, readTmuxServerArgs, tmuxAttachArgv, resolveNativeAttachment } from "./tmux-attachment.js";
+import { NativeSessionBindingError } from "@openrig/daemon/windows-launch";
 import { openRexView } from "./terminal-window-rex.js";
 import { findLiveHerdrWorkspace, fixedSizeWorkspaceNote, type HerdrTab, type LiveWorkspaceSearch } from "@openrig/daemon/herdr-live-workspace";
 import type { FollowControls, OpenAllResult, OpenAllRigResult, OpenViewResult } from "./commands/terminal.js";
+
+/** Named macOS terminal for `--window`. Empty keeps automatic detection (#5642). */
+export type MacosTerminalApp = "" | "ghostty" | "terminal" | "iterm2";
+
+export const MACOS_TERMINAL_APP_CHOICES = ["", "ghostty", "terminal", "iterm2"] as const;
+
+/** Read and validate `terminal.macos_app`; unknown values throw with the config message. */
+export function resolveMacosTerminalApp(raw: unknown): MacosTerminalApp {
+  if (raw === undefined || raw === null) return "";
+  const value = String(raw);
+  if ((MACOS_TERMINAL_APP_CHOICES as readonly string[]).includes(value)) return value as MacosTerminalApp;
+  throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${value}"`);
+}
+
+function readConfiguredMacosApp(): MacosTerminalApp {
+  try {
+    // resolve() warns about an invalid file or env value and falls back to "" (automatic detection).
+    return new ConfigStore().resolve().terminal.macosApp as MacosTerminalApp;
+  } catch (error) {
+    // A malformed config.json throws before env values are read, so read an explicit env choice here.
+    const reason = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[openrig-config] terminal.macos_app could not be resolved: ${reason}; using OPENRIG_TERMINAL_MACOS_APP or automatic detection\n`);
+    try {
+      return resolveMacosTerminalApp(process.env.OPENRIG_TERMINAL_MACOS_APP);
+    } catch {
+      return "";
+    }
+  }
+}
 
 // The daemon opens every rig of a bulk Herdr open one after another and answers once, so the bulk
 // request gets a longer deadline than a single open. A longer wait neither speeds nor cancels it.
@@ -23,7 +54,7 @@ export const BULK_TERMINAL_OPEN_UNCONFIRMED =
   + "the daemon may still be opening views. Inspect the existing Herdr views before retrying: "
   + "a retry reuses only a view confirmed live, so a rig still opening, or one whose live check can't be confirmed, can get another workspace.";
 
-interface Pane { seat: string; label: string; paneCommand: string; recoveryCommand?: string }
+interface Pane { seat: string; label: string; paneCommand: string; recoveryCommand?: string; attachArgv?: string[]; readOnly?: boolean; host?: string }
 interface Preview {
   planId: string;
   session?: string;
@@ -49,6 +80,8 @@ export interface WindowDeps {
   /** Hosting terminal measurement also works for an agent shell tool with piped stdio. */
   columns?(): Promise<number | undefined>;
   notice?(message: string): void;
+  /** Named macOS terminal app for new windows; unset/"" keeps automatic detection. */
+  macosApp?: MacosTerminalApp;
 }
 
 export function defaultWindowDeps(): WindowDeps {
@@ -77,6 +110,7 @@ export function defaultWindowDeps(): WindowDeps {
     id: () => randomUUID().slice(0, 12),
     notice: message => process.stderr.write(`${message}\n`),
     herdrConfig: (socketPath, columns) => prepareHerdrLaunchConfig(env, socketPath, columns),
+    macosApp: readConfiguredMacosApp(),
     columns: async () => {
       if (process.stdout.isTTY && process.stdout.columns > 0) return process.stdout.columns;
       try {
@@ -86,8 +120,17 @@ export function defaultWindowDeps(): WindowDeps {
       } catch { /* A detached shell tool may still name its hosting tmux pane. */ }
       if (process.env["TMUX"] && process.env["TMUX_PANE"]) {
         try {
-          const size = await run("tmux", ["display-message", "-p", "-t", process.env["TMUX_PANE"], "#{window_width}"], { encoding: "utf8", timeout: 1000 });
-          const width = Number(size.stdout.trim());
+          const pane = process.env["TMUX_PANE"];
+          const isWindows = process.platform === "win32";
+          // With no target, psmux uses the session from TMUX. List every window in that
+          // session because the caller's pane may be in an inactive window.
+          const args = isWindows
+            ? ["list-panes", "-s", "-F", "#{pane_id} #{window_width}"]
+            : ["display-message", "-p", "-t", pane, "#{window_width}"];
+          const size = await run("tmux", args, { encoding: "utf8", timeout: 1000 });
+          const width = Number(isWindows
+            ? size.stdout.split(/\r?\n/).find(line => line.startsWith(`${pane} `))?.slice(pane.length + 1)
+            : size.stdout.trim());
           if (Number.isSafeInteger(width) && width > 0) return width;
         } catch { /* An ancestor may still own the person's terminal. */ }
       }
@@ -145,28 +188,45 @@ async function windowLauncher(deps: WindowDeps, notes: string[]): Promise<((comm
   if (host === "herdr" || inHerdrPane(deps.env)) return { currentHerdr: true };
   if (deps.env["SSH_CONNECTION"] || deps.env["SSH_CLIENT"] || deps.env["SSH_TTY"]) return "This is an SSH session; no desktop window is opened over SSH.";
   if (deps.platform === "darwin") {
-    const inGhostty = host === "ghostty" || host === "com.mitchellh.ghostty";
-    const inTerminal = host === "Apple_Terminal" || host === "com.apple.Terminal";
-    const newApp = !inGhostty && !inTerminal;
-    // Desktop shell tools need no stdin TTY, but a background job must not summon an app.
-    if (newApp && (await deps.exec("/bin/launchctl", ["managername"]).catch(() => "")).trim() !== "Aqua") {
-      return "No local macOS desktop session could be confirmed.";
-    }
-    const app = !inTerminal ? ["/Applications/Ghostty.app", path.join(deps.env["HOME"] ?? homedir(), "Applications/Ghostty.app")].find(deps.exists) : undefined;
-    let ghostty = false;
-    if (app) {
+    const choice = resolveMacosTerminalApp(deps.macosApp ?? "");
+    const findApp = (...names: string[]) => names.flatMap(name => [
+      `/Applications/${name}`,
+      path.join(deps.env["HOME"] ?? homedir(), "Applications", name),
+    ]).find(deps.exists);
+    const ghosttyScriptable = async (app: string): Promise<boolean> => {
       try {
         const version = await deps.exec("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", path.join(app, "Contents/Info.plist")]);
         const [major, minor] = version.trim().split(".").map(Number);
-        ghostty = major! > 1 || (major === 1 && minor! >= 3);
-      } catch { /* No other app is a substitute for the hosting terminal. */ }
+        return major! > 1 || (major === 1 && minor! >= 3);
+      } catch { /* No other app is a substitute for the hosting terminal. */ return false; }
+    };
+    interface MacosTerminalSpec {
+      label: string;
+      hosts: readonly string[];
+      /** Empty means always present (Terminal); otherwise `missingError` explains an absent bundle. */
+      bundles: readonly string[];
+      missingError?: string;
+      /** Ghostty only: refuse when the found bundle is not scriptable (1.3+). */
+      requireScriptable: boolean;
+      script: (newApp: boolean) => string;
+      hostedNote: string;
+      surface: (reported: string) => string;
     }
-    if (inGhostty && !ghostty) return "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
-    if (app && !ghostty) notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
-    const permissionNotice = `It is fine to click Allow if macOS asks to control ${ghostty ? "Ghostty" : "Terminal"}; this lets OpenRig open the view they asked for.`;
-    if (newApp) notes.push(`Tell the person: ${permissionNotice} The app uses its own new-window size because this caller has no scriptable terminal window to copy.`);
-    // A tab group shares bounds: copying its current bounds also leaves the original unchanged.
-    const script = ghostty ? `on run argv
+    // iTerm2 uses its AppleScript dictionary (`create window/tab with default profile command …`):
+    // it runs the attach command in the new session and returns a surface, the same Automation class
+    // as Ghostty and Terminal. The dictionary is marked deprecated in favour of the Python API, but
+    // that API needs a separate runtime and is not a fit for this one-shot launcher.
+    const macosTerminals: Record<Exclude<MacosTerminalApp, "">, MacosTerminalSpec> = {
+      ghostty: {
+        label: "Ghostty",
+        hosts: ["ghostty", "com.mitchellh.ghostty"],
+        bundles: ["Ghostty.app"],
+        missingError: "Ghostty is not installed at /Applications/Ghostty.app or ~/Applications/Ghostty.app.",
+        requireScriptable: true,
+        hostedNote: "Ghostty keeps the person's window size; layout uses the hosting terminal's measured width when available.",
+        surface: reported => reported,
+        // A tab group shares bounds: copying its current bounds also leaves the original unchanged.
+        script: newApp => `on run argv
 tell application "Ghostty"
   set cfg to new surface configuration
   set command of cfg to item 1 of argv
@@ -182,7 +242,16 @@ tell application "Ghostty"
     return "window"
   end if
 end tell
-end run` : `on run argv
+end run`,
+      },
+      terminal: {
+        label: "Terminal",
+        hosts: ["Apple_Terminal", "com.apple.Terminal"],
+        bundles: [],
+        requireScriptable: false,
+        hostedNote: "The new Terminal view copies the person's front-window bounds when available; existing window settings were kept.",
+        surface: () => "window",
+        script: newApp => `on run argv
 tell application "Terminal"
   set personBounds to missing value
   ${newApp ? "-- No hosting Terminal window: keep the new-window profile defaults." : "if (count of windows) > 0 then set personBounds to bounds of front window"}
@@ -193,18 +262,77 @@ tell application "Terminal"
   activate
   return "window:" & (number of columns of viewTab)
 end tell
-end run`;
+end run`,
+      },
+      iterm2: {
+        label: "iTerm2",
+        hosts: ["iTerm.app", "com.googlecode.iterm2"],
+        bundles: ["iTerm.app"],
+        missingError: "iTerm2 is not installed at /Applications/iTerm.app or ~/Applications/iTerm.app.",
+        requireScriptable: false,
+        hostedNote: "iTerm2 keeps the person's window size; layout uses the hosting terminal's measured width when available.",
+        surface: reported => reported.startsWith("tab") ? "tab" : "window",
+        script: newApp => `on run argv
+tell application "iTerm"
+  if ${newApp ? "false" : "(count of windows) > 0"} then
+    set w to current window
+    tell w
+      create tab with default profile command (item 1 of argv)
+    end tell
+    set cols to columns of current session of w
+    activate
+    return "tab:" & cols
+  else
+    set newWindow to (create window with default profile command (item 1 of argv))
+    set cols to columns of current session of newWindow
+    activate
+    return "window:" & cols
+  end if
+end tell
+end run`,
+      },
+    };
+    const GHOSTTY_UNSCRIPTABLE = "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
+    const unavailable = async (spec: MacosTerminalSpec): Promise<"missing" | "unscriptable" | null> => {
+      if (!spec.bundles.length) return null;
+      const appPath = findApp(...spec.bundles);
+      if (!appPath) return "missing";
+      return spec.requireScriptable && !(await ghosttyScriptable(appPath)) ? "unscriptable" : null;
+    };
+
+    // An explicit choice is the only candidate and wins over detection, including an installed Ghostty.
+    // Unset: Terminal when called from Terminal, otherwise Ghostty if scriptable, then Terminal.
+    const inTerminal = macosTerminals.terminal.hosts.includes(host ?? "");
+    const candidates = choice ? [macosTerminals[choice]]
+      : inTerminal ? [macosTerminals.terminal]
+      : [macosTerminals.ghostty, macosTerminals.terminal];
+    const newApp = !candidates.some(candidate => candidate.hosts.includes(host ?? ""));
+    // Desktop shell tools need no stdin TTY, but a background job must not summon an app.
+    if (newApp && (await deps.exec("/bin/launchctl", ["managername"]).catch(() => "")).trim() !== "Aqua") {
+      return "No local macOS desktop session could be confirmed.";
+    }
+    let chosen: MacosTerminalSpec | undefined;
+    for (const candidate of candidates) {
+      const reason = await unavailable(candidate);
+      if (!reason) { chosen = candidate; break; }
+      if (choice) return reason === "missing" ? candidate.missingError! : GHOSTTY_UNSCRIPTABLE;
+      if (candidate.hosts.includes(host ?? "")) return GHOSTTY_UNSCRIPTABLE;
+      if (reason === "unscriptable") notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
+    }
+    // An unavailable explicit choice returned above; unset candidates end with Terminal, which is always present.
+    const spec = chosen!;
+    const permissionNotice = `It is fine to click Allow if macOS asks to control ${spec.label}; this lets OpenRig open the view they asked for.`;
+    if (newApp) notes.push(`Tell the person: ${permissionNotice} The app uses its own new-window size because this caller has no scriptable terminal window to copy.`);
+    const script = spec.script(newApp);
     // A denied/uncertain Automation request is returned once, never replayed in another app.
     return async command => {
       if (newApp) deps.notice?.(permissionNotice);
       const reported = (await deps.exec("/usr/bin/osascript", ["-e", script, command], 120_000)).trim();
       const columns = Number(reported.split(":")[1]);
       notes.push(newApp
-        ? `${ghostty ? "Ghostty" : "Terminal"} opened a new window using its own profile settings; no existing window was resized.`
-        : ghostty
-        ? "Ghostty keeps the person's window size; layout uses the hosting terminal's measured width when available."
-        : "The new Terminal view copies the person's front-window bounds when available; existing window settings were kept.");
-      return { app: ghostty ? "Ghostty" : "Terminal", surface: ghostty ? reported : "window", ...(Number.isSafeInteger(columns) && columns > 0 ? { columns } : newApp ? { columns: undefined } : {}) };
+        ? `${spec.label} opened a new window using its own profile settings; no existing window was resized.`
+        : spec.hostedNote);
+      return { app: spec.label, surface: spec.surface(reported), ...(Number.isSafeInteger(columns) && columns > 0 ? { columns } : newApp ? { columns: undefined } : {}) };
     };
   }
   if (deps.platform !== "linux") return `No supported desktop launcher on ${deps.platform}.`;
@@ -224,6 +352,167 @@ end run`;
     };
   }
   return `Unrecognised or unavailable hosting terminal: ${JSON.stringify(host ?? "unknown")}.`;
+}
+
+/** A refusal when no Windows Terminal window may be opened from here, else wt.exe and the measured viewport query. */
+async function windowsTerminal(deps: WindowDeps): Promise<string | { terminal: string; viewport: string }> {
+  if (deps.env["CI"] && !["0", "false"].includes(deps.env["CI"])) return "This is a CI run.";
+  if (deps.env["SSH_CONNECTION"] || deps.env["SSH_CLIENT"] || deps.env["SSH_TTY"]) return "This is an SSH session; no desktop window is opened over SSH.";
+  const where = path.win32.join(deps.env["SystemRoot"] ?? "C:\\Windows", "System32", "where.exe");
+  const terminal = (await deps.exec(where, ["wt.exe"]).catch(() => "")).trim().split(/\r?\n/)[0]!;
+  if (!path.win32.isAbsolute(terminal)) return "Windows Terminal (wt.exe) is unavailable. Install Windows Terminal, then retry.";
+  const measured = await deps.columns?.().catch(() => undefined);
+  return { terminal, viewport: Number.isSafeInteger(measured) && measured! > 0 ? `&viewportColumns=${measured}` : "" };
+}
+
+/** wt.exe arguments for one new window: a tab per composed page, a pane per local seat attached in place with psmux. */
+async function windowsTerminalWindow(composed: Preview["composed"], deps: WindowDeps) {
+  const server = readTmuxServerArgs(composed.localTmuxServer);
+  const degraded = [...composed.degraded];
+  const pages = (await Promise.all(composed.pages.map(async page => (await Promise.all(page.map(async pane => {
+    if (pane.host) {
+      degraded.push({ seat: pane.seat, host: pane.host, reason: "Windows Terminal views attach local seats only; open this seat on its own host." });
+      return [];
+    }
+    // A local tile's argv carries its session and the daemon's tmux (tile-attach.ts: sh,-c,script,name,session,tmux,...server).
+    const argv = pane.attachArgv!;
+    try {
+      const target = await resolveNativeAttachment({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, deps.exec);
+      return [{ seat: pane.seat, title: pane.label, argv: tmuxAttachArgv(target, "win32") }];
+    } catch (error) {
+      if (!(error instanceof NativeSessionBindingError)) throw error;
+      degraded.push({ seat: pane.seat, host: "local", reason: error.message });
+      return [];
+    }
+  }))).flat()))).filter(page => page.length);
+  // wt.exe splits its command line at every unescaped ';'.
+  const literal = (word: string) => word.replaceAll(";", "\\;");
+  const pane = (tile: { title: string; argv: string[] }) => ["--title", literal(tile.title.replace(/[\0-\x1f]/g, " ")), "--suppressApplicationTitle", ...tile.argv.map(literal)];
+  const args = ["--window", "new"];
+  for (const page of pages) {
+    // Rows top to bottom, then each row's columns from the bottom row up; each split gives the new pane its share.
+    const columns = Number.isSafeInteger(composed.columns) && composed.columns! > 0 ? composed.columns! : Math.ceil(Math.sqrt(page.length));
+    const rows: Array<typeof page> = [];
+    for (let index = 0; index < page.length; index += columns) rows.push(page.slice(index, index + columns));
+    if (args.length > 2) args.push(";");
+    args.push("new-tab", ...pane(rows[0]![0]!));
+    rows.forEach((row, index) => { if (index) args.push(";", "split-pane", "-H", "--size", String((rows.length - index) / (rows.length - index + 1)), ...pane(row[0]!)); });
+    for (let index = rows.length - 1; index >= 0; index--) {
+      const row = rows[index]!;
+      row.forEach((tile, column) => { if (column) args.push(";", "split-pane", "-V", "--size", String((row.length - column) / (row.length - column + 1)), ...pane(tile)); });
+      if (index) args.push(";", "move-focus", "up");
+    }
+  }
+  if (pages.length > 1) args.push(";", "focus-tab", "--target", "0");
+  return { args, opened: pages.flatMap(page => page.map(tile => tile.seat)), degraded, pages: pages.length };
+}
+
+/** One Windows Terminal window: a tab per composed page, a pane per seat attached in place with psmux. Source sessions stay intact. */
+async function openWindowsTerminalView(client: DaemonClient, view: string, deps: WindowDeps, expectedPlan?: string): Promise<OpenViewResult> {
+  const recovery = `rig terminal open ${shellQuote(view)} --window`;
+  const refused = (reason: string): OpenViewResult => ({ ...failure("tmux", `No terminal window was opened. ${reason} On the daemon's desktop, run: ${recovery}`), windowAttempted: false });
+  const host = await windowsTerminal(deps);
+  if (typeof host === "string") return refused(host);
+  const preview = await client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr${host.viewport}`, { headers: terminalAuthHeaders() });
+  if (preview.status >= 400 || !("composed" in preview.data)) return refused((preview.data as OpenViewResult).error ?? "Could not compose the requested view.");
+  const { composed, planId } = preview.data;
+  if (expectedPlan !== undefined && expectedPlan !== planId) return failure("tmux", "The terminal view changed since preview. Refresh the preview before opening.");
+  await assertLocalTmux(client, preview.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
+  const { args, opened, degraded, pages } = await windowsTerminalWindow(composed, deps);
+  if (!pages) return { ...refused("No conversations are attachable."), absent: composed.absent, degraded };
+  try {
+    await deps.launch(host.terminal, args);
+  } catch (error) {
+    return { ...failure("tmux", `Terminal window status is unknown. ${(error as Error).message} Inspect the desktop before retrying: ${recovery}`), windowAttempted: true, absent: composed.absent, degraded };
+  }
+  return {
+    provider: "tmux", ok: true, opened, remote: [], absent: composed.absent, degraded, pages,
+    window: { app: "Windows Terminal", surface: "window-requested" },
+    notes: ["Requested a new Windows Terminal window; each pane attaches to its seat's own session. Existing conversations were preserved.",
+      "Check the new terminal shows the intended view; window creation alone is not visual confirmation."],
+  };
+}
+
+/** `--all` on Windows: one Windows Terminal window per non-empty local rig, in the order the tmux fallback uses. */
+async function openAllWindowsTerminalWindows(client: DaemonClient, deps: WindowDeps): Promise<OpenAllResult> {
+  const refused = (code: string, error: string): OpenAllResult => ({ ok: false, provider: "tmux", rigs: [], windowAttempted: false, code, error });
+  let host: Awaited<ReturnType<typeof windowsTerminal>>;
+  let rigIdentities: Array<{ id: string; name: string }>;
+  try {
+    host = await windowsTerminal(deps);
+    if (typeof host === "string") return refused("terminal_window_failed", `No terminal window was opened. ${host}`);
+    const statusRes = await client.get<{ tmux?: { mode?: "inherit" | "isolated" } }>("/api/terminal/status", { headers: terminalAuthHeaders() });
+    if (statusRes.status >= 400) return refused("terminal_window_failed", `Cannot inspect tmux status (HTTP ${statusRes.status}).`);
+    await assertLocalTmux(client, statusRes.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
+    const viewsRes = await client.get<{ rigIdentities?: Array<{ id: string; name: string }>; error?: string }>("/api/terminal/views", { headers: terminalAuthHeaders() });
+    if (viewsRes.status >= 400 || !Array.isArray(viewsRes.data?.rigIdentities)) {
+      return refused("views_unavailable", viewsRes.data?.error ?? `Cannot list rig views (HTTP ${viewsRes.status}).`);
+    }
+    const byId = new Map(viewsRes.data.rigIdentities.map(rig => [rig.id, rig]));
+    rigIdentities = [...byId.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  } catch (err) {
+    return refused("terminal_window_failed", `No terminal window was opened. ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const rigs: OpenAllRigResult[] = [];
+  let anyWindowAttempted = false;
+  for (const identity of rigIdentities) {
+    const rig = identity.name;
+    const view = `rig:${identity.id}`;
+    const failed = (error: string, extra: Partial<OpenAllRigResult> = {}) =>
+      rigs.push({ rig, rigId: identity.id, view, outcome: "failed", opened: [], absent: [], degraded: [], skipped: [], error, ...extra });
+    let previewRes: { status: number; data: Preview | OpenViewResult };
+    try {
+      previewRes = await client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr&bulk=1${host.viewport}`, { headers: terminalAuthHeaders() });
+    } catch (err) {
+      failed(err instanceof Error ? err.message : String(err), { code: "terminal_window_failed" });
+      continue;
+    }
+    if (previewRes.status >= 400 || !("composed" in previewRes.data)) {
+      const errData = previewRes.data as OpenViewResult;
+      failed(errData.error ?? "Could not compose rig view.", errData.code ? { code: errData.code } : {});
+      continue;
+    }
+    const { composed, skipped = [] } = previewRes.data;
+    let window: Awaited<ReturnType<typeof windowsTerminalWindow>>;
+    try {
+      window = await windowsTerminalWindow(composed, deps);
+    } catch (err) {
+      failed(err instanceof Error ? err.message : String(err), { code: "terminal_window_failed", absent: composed.absent, degraded: composed.degraded, skipped });
+      continue;
+    }
+    const { args, opened, degraded, pages } = window;
+    if (!pages) {
+      const outcome = skipped.length > 0 && composed.absent.length === 0 ? "skipped" : "absent";
+      rigs.push({ rig, rigId: identity.id, view, outcome, opened: [], absent: composed.absent, degraded, skipped });
+      continue;
+    }
+    try {
+      anyWindowAttempted = true;
+      await deps.launch(host.terminal, args);
+    } catch (err) {
+      failed(`Terminal window status is unknown. ${(err as Error).message} Inspect the desktop before retrying.`, { absent: composed.absent, degraded, skipped });
+      continue;
+    }
+    rigs.push({
+      rig, rigId: identity.id, view, outcome: "opened", opened, absent: composed.absent, degraded, skipped,
+      notes: ["Requested a new Windows Terminal window; each pane attaches to its seat's own session. Existing conversations were preserved."],
+    });
+  }
+  const anyOpened = rigs.some(r => r.outcome === "opened");
+  const anyFailed = rigs.some(r => r.outcome === "failed");
+  const failedSummary = rigs.filter(r => r.outcome === "failed").map(r => `${r.rig}: ${r.error}`).join("; ");
+  return {
+    ok: anyOpened,
+    provider: "tmux",
+    rigs,
+    ...(anyOpened ? { window: { app: "Windows Terminal", surface: "window-requested" } } : {}),
+    ...(anyFailed ? { windowAttempted: anyWindowAttempted } : {}),
+    ...(!anyOpened && anyFailed ? {
+      code: "terminal_window_failed",
+      error: anyWindowAttempted ? `Windows Terminal windows were requested, but none was confirmed: ${failedSummary}` : `No terminal window was opened. ${failedSummary}`,
+    } : {}),
+    ...(anyOpened ? { notes: ["Check each new terminal shows the intended rig; window creation alone is not visual confirmation."] } : {}),
+  };
 }
 
 function failure(provider: string, error: string): OpenViewResult {
@@ -506,6 +795,7 @@ export async function openTerminalWindow(client: DaemonClient, view: string, req
     if (following && selectedProvider !== "herdr") throw new Error("Following requires the qualified Herdr provider.");
     if (session !== undefined && selectedProvider !== "herdr") throw new Error("--session selects a Herdr session; use --provider herdr.");
     if (selectedProvider && !["herdr", "tmux"].includes(selectedProvider)) throw new Error("--window supports herdr, rex or tmux. Use cmux without --window.");
+    if (deps.platform === "win32" && selectedProvider !== "herdr") return await openWindowsTerminalView(client, view, deps, expectedPlan);
     const launchWindow = await windowLauncher(deps, windowNotes);
     const measured = typeof launchWindow !== "string" ? await deps.columns?.().catch(() => undefined) : undefined;
     let viewportColumns = Number.isSafeInteger(measured) && measured! > 0 ? measured : undefined;
@@ -745,6 +1035,7 @@ export async function openAllTerminalWindows(
     return { ok: false, provider: "tmux", rigs: [], code: "unsupported_terminal_session", error: "--session selects a Herdr session; use --provider herdr." };
   }
 
+  if (deps.platform === "win32" && selected !== "herdr" && session === undefined) return openAllWindowsTerminalWindows(client, deps);
   const launchWindow = await windowLauncher(deps, windowNotes);
   if (typeof launchWindow === "string") {
     return { ok: false, provider: selected ?? "herdr", rigs: [], windowAttempted: false, code: "terminal_window_failed", error: `No terminal window was opened. ${launchWindow}`, notes: windowNotes };

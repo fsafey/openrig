@@ -36,9 +36,14 @@ export interface NodeBinding extends Binding {
   accountHome?: string | null;
   accountToken?: import("./claude-seat-token.js").ClaudeSeatTokenRef | null;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
+  /** #3245: `launch.claude_sideload` as this launch's operation read it, set by the startup orchestrator and the successor
+   *  launcher. Off, the Claude launch allows reading the seat's skill list and skills, and forwards no plugin folders. */
+  claudeSideload?: boolean;
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
+  /** A staged runtime switch's target selection; [] means none. Never saved before cutover. */
+  roleMcpEntries?: readonly import("./projection-planner.js").ProjectionEntry[];
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
@@ -51,12 +56,17 @@ export interface NodeBinding extends Binding {
   launchPosture?: "floor" | "full_bypass" | "auto";
   /** Explicit Claude native mode; checked against the bound managed executable. */
   permissionMode?: string;
+  /** Only a recorded automatic new-team choice may use its prior defaults when capability discovery is unavailable. */
+  automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback;
   /** Persisted rig opt-in to per-launch warning acceptance, only at full_bypass. */
   nonInterruptive?: boolean;
   /** Launch-only operational default, derived from the persisted kernel rig and explicit selections. */
   kernelAuthority?: boolean;
   /** Derived at launch only when no authored policy, seat choice or native profile applies. */
   teamPermissionDefault?: boolean;
+  /** A Claude seat on Claude's own mode (native-permission-store): its launch passes no
+   *  permission flag, so the person's settings, else Claude's built-in Auto where available, else Manual decide. */
+  claudeNativeDefault?: boolean;
   /** Reserved successor generation; current tenure remains the input fence until commit. */
   launchGeneration?: string;
   /** Slice 16: a successor staged beside the seat's current occupant on another runtime. That occupant stays the
@@ -134,6 +144,8 @@ export const ATTENTION_REQUIRED_READINESS_CODES = new Set([
   "bypass_consent_gate",
   // Claude's gated-grants backstop (#2820 item 2): approving the folder's pre-approved tool permissions is the person's call.
   "claude_gated_grants_gate",
+  // An authored additional working directory needs its own trust decision; never auto-answer it.
+  "claude_additional_directory_gate",
   // Claude's resume chooser or picker waits for a person to choose a conversation; startup stops waiting and says so.
   "claude_resume_selection_prompt",
   // Codex auth refusal (stored OAuth token can no longer be refreshed).
@@ -187,7 +199,12 @@ export type HarnessLaunchResult = {
      *  handover recovery, #2985). */
     /** `launcher`: the installation's launcher the launch went through (#3766), when it differs from `path`, the file it
      *  selected (a managed launch runs the file its PATH's `claude` resolved to). */
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    /** `script`: a Node-run Claude's script (Windows npm's cli.js), when `path` is the Node that runs it. Node is the
+     *  process a proof finds; the script is Claude's file. */
+    launchedExecutable?: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    /** A classic launch with no pinned executable: the file its pane shell wrote what its `claude` lookup found to
+     *  (`claudeLookupFile`), for the launch's record. */
+    classicLookupFile?: string;
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
     resumedProcess?: { pid: number; startedAt: string } }
@@ -223,7 +240,9 @@ export type HarnessLaunchResult = {
     screenBeforeInput?: true;
     /** Codex (#1524), reporting only: a managed resume of a known conversation ended without proof and without a gate
      *  on the newest screen (records unread or unknown, or the window ended, whatever the last frame showed). Not set
-     *  for a disproved resume (see `resumeMismatch`). The resumed Codex may still be running the conversation. */
+     *  for a disproved resume (see `resumeMismatch`). The resumed Codex may still be running the conversation.
+     *  Claude Code: its managed resume's wait ended with Claude possibly still starting (no gate, no other
+     *  occupant). Not set for a sign-in, trust or MCP gate. */
     resumeUnproven?: true;
     /** Codex (#1524), reporting only: the resumed process's own records name a different conversation (`opened`). */
     resumeMismatch?: { opened: string };
@@ -298,7 +317,7 @@ export interface RuntimeAdapter {
   readonly runtime: string;
   /** Check launch preconditions before an in-place handover ends the predecessor.
    * A concrete conflict refuses; an inconclusive check may allow launch with a warning. */
-  preflightLaunch?(binding: NodeBinding): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
+  preflightLaunch?(binding: NodeBinding, opts?: { forkSource?: ForkSource }): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
   /** Native input acknowledgement, when supported. Preparation must precede the paste it acknowledges. */
   prepareInput?(sessionName: string, text: string): PreparedInput;
   /** The file an adapter's project() writes for a skill when it lives outside
@@ -331,8 +350,10 @@ export interface RuntimeAdapter {
   refreshRuntimeFragments?(entries: ClaudeFragmentEntry[], binding: NodeBinding): ProjectionResult;
 
   /** Deliver startup files. Claude's post-launch path can reuse the orchestrator's checked send.
-   * The adapter still owns file reads, ordering, provisioning and required/optional errors. */
-  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>): Promise<StartupDeliveryResult>;
+   * The adapter still owns file reads, ordering, provisioning and required/optional errors. An adapter that types a file
+   * itself awaits `beforeTyping` first, each time; it throws when that file is held, and nothing is typed then. */
+  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>,
+    beforeTyping?: () => Promise<void>): Promise<StartupDeliveryResult>;
 
   /**
    * Launch the harness (claude/codex/terminal) inside the tmux session.

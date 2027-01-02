@@ -113,6 +113,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(h.calls).toContain("relaunch rig-1 dev.a snap-1 with work keeping effort high");
     expect(result.seat?.effort).toContain("kept the running effort high");
     expect(result.seat?.effort).toContain("the runtime default");
+    expect(result.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort <level> --reason "<why>" chooses one.`);
     expect(h.ref()).toMatchObject({ label: "work" });
   });
 
@@ -127,7 +128,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(result.seat?.effort).toContain("asked to keep the running effort high");
     expect(result.seat?.effort).toContain("explicit effort choice at that time, else the snapshot's effort");
     expect(result.seat?.effort).not.toContain("saved effort low");
-    expect(result.seat?.effort).toContain(`rig seat set-effort ${SEAT} high`);
+    expect(result.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort high --reason "<why>"`);
   });
 
   it("reports the seat's chosen effort when a choice saved during the switch won at restore's launch-effort seam", async () => {
@@ -154,6 +155,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(u.seat?.effort).toContain("couldn't be read");
     expect(u.seat?.effort).toContain("didn't report resuming");
     expect(u.seat?.effort).not.toContain("kept");
+    expect(u.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort <level> --reason "<why>" chooses one first.`);
   });
 
   it("keeps a running --effort that differs from the seat's saved, authored one", async () => {
@@ -309,7 +311,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
     expect(r).toMatchObject({ outcome: "unknown", reasons: ["relaunch_threw"], seat: { restart: { recoveryCommand: "rig launch rig dev.a --snapshot-id snap-1" } } });
     expect(r.seat?.effort).toContain("asked to keep the running effort high");
-    expect(r.seat?.effort).toContain(`rig seat set-effort ${SEAT} high`);
+    expect(r.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort high --reason "<why>"`);
   });
 
   it("a token the relaunch couldn't apply is reported: the reference is saved, the token didn't take effect, and the warning is carried", async () => {
@@ -499,6 +501,21 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     // Read before the seat's process was touched, and never a refusal: the relaunch ran once.
     expect(h.calls.indexOf(`token step ${SEAT} node-a`)).toBeLessThan(h.calls.findIndex((call) => call.startsWith("relaunch")));
     expect(h.calls.filter((call) => call.startsWith("relaunch"))).toHaveLength(1);
+  });
+
+  it.each(["none", "unknown"] as const)("a non-resumed relaunch keeps actual warnings and the forecast, effect=%s", async effect => {
+    const file = tokenFile();
+    const before = { label: "personal", tokenFile: tokenFile() };
+    const warning = "Claude Auto is unavailable; this launch uses its normal permission behavior.";
+    for (const warnings of [[warning], []]) {
+      const h = harness({ ref: before, tokenStepProblem: NO_IDENTITY,
+        relaunch: { ok: false, effect, code: effect === "none" ? "awaiting-decision" : "attention_required", message: "Permission prompt", warnings } });
+      const result = await h.svc.switchAccount(to("work", file), h.seatRestart, h.claudeSeat);
+      expect(result.seat?.warnings).toEqual([claudeSeatTokenStepForecastNotice({ label: "work", tokenFile: file }, NO_IDENTITY), ...warnings]);
+      expect(result.outcome).toBe(effect === "none" ? "failed_safely" : "unknown");
+      expect(h.ref()).toEqual(effect === "none" ? before : { label: "work", tokenFile: file });
+      expect(h.calls.filter(call => call.startsWith("relaunch"))).toHaveLength(1);
+    }
   });
 
   it("a resumed relaunch reports what its token step did in place of the earlier warning", async () => {

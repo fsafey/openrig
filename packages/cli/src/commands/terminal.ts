@@ -174,7 +174,7 @@ function humanOpen(r: OpenViewResult, viaWindow: boolean): string {
       : r.ok && r.placement?.mode === "core"
         ? `Placed in herdr-core on ${r.placement.host} as view ${r.placement.viewId}. Any herdr-app connected to ${r.placement.host} shows it; OpenRig can't see that window.`
       : r.ok && r.reusedWorkspace
-        ? `${viaWindow ? "Terminal window requested. " : ""}Reused ${target} workspace ${r.reusedWorkspace.id} for view ${JSON.stringify(r.reusedWorkspace.view)}.`
+        ? `${viaWindow ? "Terminal window requested. " : ""}Reused ${target} ${r.provider === "rex" ? "session" : "workspace"} ${r.reusedWorkspace.id} for view ${JSON.stringify(r.reusedWorkspace.view)}.`
         : tiled > 0
           ? `${r.window ? "Terminal window requested. " : ""}Prepared ${tiled} tile(s) in ${target}${r.pages > 1 ? ` across ${r.pages} page(s)` : ""}.`
           : `No tiles ${r.degraded.some(d => d.code === "pane_unconfirmed") ? "confirmed" : "opened"} in ${target}.`,
@@ -308,7 +308,7 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
     .argument("[view]", "a rig name, pod:<rig>/<pod>, seat:<rig>/<logical-id>, mission:<id>, slice:<id>, qitem:<id> (current local obligation owners), or a saved-view id")
     .description("Open a desktop terminal showing the view's live agents as interactive tiles")
     .option("--all", "Open one viewer per local rig in sorted rig-name order")
-    .option("--provider <name>", "herdr, herdr-app, cmux, rex or orca: open in the running provider without a desktop window; herdr focuses a workspace that still shows this view with live attachments, otherwise each open adds a new workspace, and herdr-app opens a Rig view in the herdr-app window this runs in, which must be answering; with no window on the daemon's machine, it places the view in that machine's herdr-core, where a herdr-app connected to it shows it. orca is experimental and macOS-only. tmux requires --window. Inside Rex, the default opens in Rex")
+    .option("--provider <name>", "herdr, herdr-app, cmux, rex or orca: open in the running provider without a desktop window; herdr focuses a workspace that still shows this view with live attachments, otherwise each open adds a new workspace, and herdr-app opens a Rig view in the herdr-app window this runs in, which must be answering; with no window on the daemon's machine, it places the view in that machine's herdr-core, where a herdr-app connected to it shows it. orca is experimental and supports macOS and Linux. tmux requires --window. Inside Rex, the default opens in Rex")
     .option("--orca-workspace <selector>", "Existing local Orca workspace for --provider orca (defaults to the calling Orca terminal's workspace)")
     .addOption(new Option("--orca-reveal", "TUI: show the first verified new Orca tab").hideHelp())
     .option("--session <name>", "Herdr session on the daemon's host; --session default selects Herdr's default session")
@@ -463,8 +463,8 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
           }
           expectedPlan = preview.data.planId;
         }
-        // Herdr focuses a workspace that still shows this view live instead of adding a copy (#3052).
-        const reuseLive = !following && opts.provider?.trim() === "herdr";
+        // Herdr and Rex focus a workspace or session that still shows this view live instead of adding a copy (#3052).
+        const reuseLive = !following && ["herdr", "rex"].includes(opts.provider?.trim() ?? "");
         const body = { view, ...(opts.provider ? { provider: opts.provider } : {}), ...(session !== undefined ? { session } : {}), ...(expectedPlan !== undefined ? { expectedPlan } : {}), ...(reuseLive ? { reuseLive } : {}) };
         const res = await client.post<OpenViewResult>(following ? "/api/terminal/follow" : "/api/terminal/open",
           { ...body, ...following }, { timeoutMs: TERMINAL_OPEN_TIMEOUT_MS, ...(following ? { headers: terminalAuthHeaders() } : {}) });

@@ -23,6 +23,8 @@ describe.skipIf(process.platform === "win32")("parent-session cleanup with an af
     const tmux = async (...args: string[]) => (await runFile("tmux", ["-S", socket, ...args], { env })).stdout.trim();
     try {
       await runFile("tmux", ["-f", "/dev/null", "-S", socket, "new-session", "-d", "-s", "owner", "sleep 600"], { env });
+      // A login zsh can write session history in the temporary HOME during teardown.
+      await tmux("set-option", "-g", "default-shell", "/bin/sh");
       // The server carries a parent Claude Code identity, so the cleanup has something to remove.
       await tmux("set-environment", "-g", "CLAUDECODE", "1");
       await tmux("set-hook", "-g", "after-new-session", "link-window -s owner:0");

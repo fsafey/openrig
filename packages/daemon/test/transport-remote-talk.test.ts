@@ -17,18 +17,24 @@ const REGISTRY = {
     { id: "box4", transport: "http" as const, url: "http://box4.test:7433", typing_off: ["lead-desk@team"] },
     // The same seat listed by its tmux session name instead.
     { id: "box5", transport: "http" as const, url: "http://box5.test:7433", typing_off: ["lead-tmux"] },
+    // A seat listed by its attached terminal's name, which has an "@" but isn't the seat's address.
+    { id: "box6", transport: "http" as const, url: "http://box6.test:7433", typing_off: ["alice@laptop"] },
+    // A seat whose address is its pod alone (logical id "lead", no member part after it).
+    { id: "box7", transport: "http" as const, url: "http://box7.test:7433", typing_off: ["lead@team"] },
   ],
   pullReceivers: [],
 };
 
-interface Call { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> }
+interface Call { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown>; signal?: AbortSignal | null }
 let calls: Call[];
 let answer: (call: Call) => Promise<Response>;
-let local: { resolveSessions: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn>; capture: ReturnType<typeof vi.fn> };
+let local: { resolveSessions: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn>; capture: ReturnType<typeof vi.fn>; broadcast: ReturnType<typeof vi.fn> };
 let app: Hono;
 let senderDb: Database.Database | undefined;
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+/** The conversation a paired seat is bound to, as its own machine names it. */
+const EXPECTED = { nodeId: "node-1", sessionName: "worker-a@team", runtime: "claude-code", nativeId: "conv-1" };
 const failWith = (code: string) => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
 
 beforeEach(() => {
@@ -39,10 +45,11 @@ beforeEach(() => {
     resolveSessions: vi.fn(async () => ({ ok: false, code: "ambiguous", error: "two seats match" })),
     send: vi.fn(),
     capture: vi.fn(),
+    broadcast: vi.fn(async () => ({ total: 0, sent: 0, failed: 0, results: [] })),
   };
   const fakeFetch = (async (url: string, init: RequestInit) => {
     const call = { url: String(url), method: String(init.method), headers: init.headers as Record<string, string>,
-      body: init.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {} };
+      body: init.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}, signal: init.signal };
     calls.push(call);
     return answer(call);
   }) as unknown as typeof fetch;
@@ -98,6 +105,16 @@ it("carries readsBack to the other machine only when the caller says it shows th
   expect(calls[1]!.body).not.toHaveProperty("readsBack");
 });
 
+it("carries --raw and deliver-now-or-not-at-all to the other machine, so a refused one isn't kept as a queue row there (#5108)", async () => {
+  await send({ session: "dev-impl@lab", text: "/compact", host: "box2", raw: true }, "dev-lead@lab");
+  await send({ session: "dev-impl@lab", text: "now only", host: "box2", deliverNowOrNotAtAll: true }, "dev-lead@lab");
+  await send({ session: "dev-impl@lab", text: "plain", host: "box2" }, "dev-lead@lab");
+  expect(calls[0]!.body).toMatchObject({ raw: true });
+  expect(calls[1]!.body).toMatchObject({ deliverNowOrNotAtAll: true });
+  expect(calls[2]!.body).not.toHaveProperty("raw");
+  expect(calls[2]!.body).not.toHaveProperty("deliverNowOrNotAtAll");
+});
+
 it("an unsigned send goes unsigned: no sender header, and the envelope's unknown-sender marker", async () => {
   const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2", actorSession: "claimed@lab" });
   expect(out.status).toBe(200);
@@ -144,7 +161,7 @@ it("an unknown or ssh-registered machine is refused before any connection, and l
   expect(unknown).toMatchObject({ status: 404, data: { ok: false, host: "box9", error: "unknown_host" } });
   const ssh = await send({ session: "dev-impl@lab", text: "hello", host: "box3" }, "dev-lead@lab");
   expect(ssh).toMatchObject({ status: 409, data: { error: "unsupported_transport" } });
-  for (const extra of [{ submitOnly: true }, { deliveryId: "d-1" }]) {
+  for (const extra of [{ submitOnly: true }, { expectedIdentity: EXPECTED, expectedActivity: { eventSeq: 1, occupantGeneration: "g-1" } }]) {
     const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2", ...extra }, "dev-lead@lab");
     expect(out).toMatchObject({ status: 400, data: { reason: "remote_send_unsupported_option" } });
   }
@@ -320,9 +337,258 @@ it("still sends to an unlisted seat on the same machine, and still captures a li
 });
 
 it("keeps the existing refusals of local-only options to another machine first, unchanged for a listed seat", async () => {
-  for (const extra of [{ submitOnly: true }, { deliveryId: "d-1" }]) {
+  for (const extra of [{ submitOnly: true }, { expectedIdentity: EXPECTED, expectedActivity: { eventSeq: 1, occupantGeneration: "g-1" } }]) {
     const out = await send({ session: "lead-desk@team", text: "hello", host: "box4", ...extra }, "sender-a@team");
     expect(out).toMatchObject({ status: 400, data: { reason: "remote_send_unsupported_option" } });
+  }
+  expect(calls).toHaveLength(0);
+});
+
+// A checked send to another machine's seat: that machine's own checked send answers it, as it answers a local one.
+it("a checked send goes to that machine's send-expected with its delivery id and expected conversation, and its receipt comes back", async () => {
+  answer = async () => json(200, { ok: true, sessionName: "worker-a@team", sent: true, verified: false,
+    identityContract: 1, checkedIdentity: EXPECTED, outboxIds: ["studio-1"] });
+  const out = await send({ session: "worker-a@team", text: "Which audience?", host: "box2", deliveryId: "studio-1", expectedIdentity: EXPECTED }, "sender-a@team");
+  expect(out.status).toBe(200);
+  expect(out.data).toMatchObject({ ok: true, host: "box2", outcome: "delivered", identityContract: 1, checkedIdentity: EXPECTED, outboxIds: ["studio-1"] });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.url).toBe("http://box2.test:7433/api/transport/send-expected");
+  expect(calls[0]!.body).toMatchObject({ session: "worker-a@team", deliveryId: "studio-1", expectedIdentity: EXPECTED, exactText: "Which audience?" });
+  expect(calls[0]!.headers["X-OpenRig-Session"]).toBe("sender-a@team@host-self");
+  expect(local.send).not.toHaveBeenCalled();
+});
+
+it("this machine's own checked-send path forwards the same way", async () => {
+  const res = await app.request("/api/transport/send-expected", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
+    body: JSON.stringify({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-2", expectedIdentity: EXPECTED }) });
+  expect(res.status).toBe(200);
+  expect(calls.map((c) => c.url)).toEqual(["http://box2.test:7433/api/transport/send-expected"]);
+  expect(calls[0]!.body).toMatchObject({ deliveryId: "studio-2", expectedIdentity: EXPECTED });
+});
+
+it("a delivery id without an expected conversation goes to that machine's own send route", async () => {
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-3" }, "sender-a@team");
+  expect(out).toMatchObject({ status: 200, data: { ok: true, outcome: "delivered" } });
+  expect(calls.map((c) => c.url)).toEqual(["http://box2.test:7433/api/transport/send"]);
+  expect(calls[0]!.body).toMatchObject({ deliveryId: "studio-3" });
+  expect(calls[0]!.body).not.toHaveProperty("expectedIdentity");
+});
+
+it("a plain send to another machine carries no delivery id or expected conversation", async () => {
+  await send({ session: "worker-a@team", text: "hello", host: "box2" }, "sender-a@team");
+  expect(calls[0]!.url).toBe("http://box2.test:7433/api/transport/send");
+  expect(calls[0]!.body).not.toHaveProperty("deliveryId");
+  expect(calls[0]!.body).not.toHaveProperty("expectedIdentity");
+});
+
+it("an invalid expected conversation is refused here, before any connection", async () => {
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", expectedIdentity: { nodeId: "n" } }, "sender-a@team");
+  expect(out).toMatchObject({ status: 400, data: { reason: "invalid_expected_identity" } });
+  expect(calls).toHaveLength(0);
+});
+
+it("an older machine without a checked send answers 404, and nothing was sent: said so, not as a refusal of the seat", async () => {
+  answer = async (call) => json(404, { error: "not_found", path: new URL(call.url).pathname });
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-4", expectedIdentity: EXPECTED }, "sender-a@team");
+  expect(out).toMatchObject({ status: 409, data: { ok: false, host: "box2", outcome: "unsupported", sent: false, reason: "remote_checked_send_unsupported" } });
+  expect(out.data.error).toMatch(/without a checked send, so nothing was sent/);
+  expect(calls).toHaveLength(1);
+  // A missing seat on a current machine is that machine's own refusal, as before.
+  answer = async () => json(404, { ok: false, reason: "session_missing", error: "Session 'worker-b@team' not found" });
+  const missing = await send({ session: "worker-b@team", text: "hello", host: "box2", deliveryId: "studio-5", expectedIdentity: { ...EXPECTED, sessionName: "worker-b@team" } }, "sender-a@team");
+  expect(missing.data).toMatchObject({ outcome: "refused", remoteStatus: 404 });
+});
+
+it("a repeat under a delivery id is that machine's answer, with what it means for the person; nothing is typed here", async () => {
+  for (const [reason, says] of [
+    ["delivery_already_attempted", /^This request typed nothing\. That machine has an earlier send under this delivery id that may already have been typed, or may still be in progress: check its own result, the seat's conversation and its input line\. Don't send it again under a new delivery id because it isn't in the conversation yet; a new id is a separate, second input, not a retry\. sent:false and inputPhase here describe this request, not the earlier send\.$/],
+    ["delivery_identity_conflict", /Nothing was typed: that machine has a different message, or another conversation, under this delivery id/],
+  ] as const) {
+    answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason, identityContract: 1, outboxIds: ["studio-6"] });
+    const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-6", expectedIdentity: EXPECTED }, "sender-a@team");
+    expect(out.data, reason).toMatchObject({ ok: false, outcome: "refused", remoteStatus: 409, remote: { reason } });
+    expect(out.data.guidance, reason).toMatch(says);
+  }
+  // A reason that names no repeat, even one that's a property name, carries no such guidance.
+  for (const reason of ["expected_identity_mismatch", "constructor"]) {
+    answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason });
+    const other = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-6", expectedIdentity: EXPECTED }, "sender-a@team");
+    expect(other.data, reason).not.toHaveProperty("guidance");
+  }
+  // Without a delivery id, the same refusal carries no such guidance.
+  answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_identity_conflict" });
+  const plain = await send({ session: "worker-a@team", text: "hello", host: "box2" }, "sender-a@team");
+  expect(plain.data).not.toHaveProperty("guidance");
+  expect(local.send).not.toHaveBeenCalled();
+});
+
+it("a checked send whose answer is lost on the way back is unconfirmed, never failed", async () => {
+  answer = async () => { throw failWith("ECONNRESET"); };
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-7", expectedIdentity: EXPECTED }, "sender-a@team");
+  expect(out).toMatchObject({ status: 202, data: { ok: false, outcome: "unconfirmed" } });
+});
+
+// A broadcast naming another machine is that machine's to resolve and send, with this relay's typing_off list held.
+const broadcast = async (body: Record<string, unknown>, sender?: string) => {
+  const res = await app.request("/api/transport/broadcast", { method: "POST",
+    headers: { "Content-Type": "application/json", ...(sender ? { "X-OpenRig-Session": sender } : {}) }, body: JSON.stringify(body) });
+  return { status: res.status, data: await res.json() as Record<string, any> };
+};
+const fanned = (...seats: string[]) => async () => json(200, { total: seats.length, sent: seats.length, failed: 0,
+  results: seats.map((sessionName) => ({ ok: true, sessionName, sent: true })) });
+
+it("a broadcast naming another machine goes to that machine's own broadcast route, never to a rig of that name here", async () => {
+  answer = fanned("worker-a@other", "worker-b@other");
+  const out = await broadcast({ rig: "other", text: "standup in 5", host: "box2" }, "sender-a@team");
+  expect(out).toMatchObject({ status: 200, data: { host: "box2", total: 2, sent: 2, failed: 0 } });
+  expect(out.data.results.map((r: { sessionName: string }) => r.sessionName)).toEqual(["worker-a@other", "worker-b@other"]);
+  expect(calls).toHaveLength(1);
+  expect([calls[0]!.method, calls[0]!.url]).toEqual(["POST", "http://box2.test:7433/api/transport/broadcast"]);
+  expect(calls[0]!.headers).toMatchObject({ "X-OpenRig-Session": "sender-a@team@host-self", "X-OpenRig-Relay": "host-self" });
+  expect(calls[0]!.body).toMatchObject({ rig: "other", text: "standup in 5" });
+  // A raw broadcast stays raw there, and the host isn't carried.
+  expect(calls[0]!.body).not.toHaveProperty("envelopeSender");
+  expect(calls[0]!.body).not.toHaveProperty("host");
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
+it.each([
+  [{ waitForIdleMs: -5 }],
+  [{ waitForIdleMs: 1000, force: true }],
+])("a broadcast naming another machine with a wait it can't use (%j) is answered here, and nothing goes to that machine", async (wait) => {
+  answer = fanned("worker-a@other");
+  const out = await broadcast({ rig: "other", text: "standup in 5", host: "box2", ...wait }, "sender-a@team");
+  expect(out).toMatchObject({ status: 400, data: { ok: false, reason: "invalid_wait_for_idle" } });
+  expect(calls).toHaveLength(0);
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
+it("an enveloped fan-out asks that machine for the envelope; its From: comes from the relayed header, or none when unsigned", async () => {
+  answer = fanned("worker-a@other");
+  await broadcast({ sessions: ["worker-a@other"], text: "hello", host: "box2", envelopeSender: "claimed@other" }, "sender-a@team");
+  await broadcast({ sessions: ["worker-a@other"], text: "hello", host: "box2", envelopeSender: "claimed@other" });
+  expect(calls[0]!.body).toMatchObject({ sessions: ["worker-a@other"], envelopeSender: "sender-a@team@host-self" });
+  expect(calls[1]!.headers).not.toHaveProperty("X-OpenRig-Session");
+  expect(calls[1]!.body.envelopeSender).toBe("unknown");
+  expect(JSON.stringify(calls)).not.toContain("claimed@other");
+});
+
+it("leaves a named seat on that machine's typing_off list out, says so for that seat, and sends to the rest", async () => {
+  answer = fanned("worker-a@team");
+  const out = await broadcast({ sessions: ["lead-desk@team", "worker-a@team"], text: "private words", host: "box4" }, "sender-a@team");
+  // The unlisted name is looked up for the seat's other names first (this fake answers it with no names).
+  const posts = calls.filter((c) => c.method === "POST");
+  expect(posts).toHaveLength(1);
+  expect(posts[0]!.body.sessions).toEqual(["worker-a@team"]);
+  expect(out).toMatchObject({ status: 200, data: { host: "box4", total: 2, sent: 1, failed: 1 } });
+  expect(out.data.results).toContainEqual(expect.objectContaining({ ok: false, sessionName: "lead-desk@team", sent: false,
+    inputPhase: "not_reached", reason: "protected_target" }));
+  expect(JSON.stringify(out.data)).not.toContain("private words");
+
+  calls = [];
+  const only = await broadcast({ sessions: ["lead-desk@team"], text: "private words", host: "box4" }, "sender-a@team");
+  expect(only).toMatchObject({ status: 200, data: { total: 1, sent: 0, failed: 1 } });
+  expect(calls).toHaveLength(0);
+});
+
+it.each([
+  [{ rig: "team" }, "rig 'team'"],
+  [{ pod: "lead", rig: "team" }, "pod 'lead' in rig 'team'"],
+  [{ pod: "lead" }, "pod 'lead'"],
+  [{}, "every seat"],
+])("sends nothing when a broadcast there could reach a listed seat, and says why: %j", async (scope, what) => {
+  const out = await broadcast({ ...scope, text: "private words", host: "box4" }, "sender-a@team");
+  expect(out).toMatchObject({ status: 403, data: { ok: false, host: "box4", sent: 0, error: "protected_target" } });
+  expect(out.data.detail).toContain("Nothing was sent to box4");
+  expect(out.data.detail).toContain(`a broadcast to ${what}`);
+  expect(out.data.detail).toContain("lead-desk@team");
+  expect(JSON.stringify(out.data)).not.toContain("private words");
+  // Only that machine's seat status was asked, for a rig or pod (here it can't place the seat, so its address decides).
+  expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
+it("a rig on that machine with no listed seat is broadcast as usual", async () => {
+  answer = fanned("worker-a@other");
+  expect(await broadcast({ rig: "other", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+  expect(calls.map((c) => c.url)).toEqual(["http://box4.test:7433/api/seat/status/lead-desk%40team", "http://box4.test:7433/api/transport/broadcast"]);
+});
+
+it("a relayed broadcast that may have run is unconfirmed, never failed; one that never connected sent nothing", async () => {
+  answer = async () => { throw failWith("ECONNRESET"); };
+  const reset = await broadcast({ rig: "other", text: "hello", host: "box2" }, "sender-a@team");
+  expect(reset).toMatchObject({ status: 202, data: { ok: false, host: "box2", outcome: "unconfirmed" } });
+  expect(reset.data.guidance).toContain("Don't send the whole broadcast again");
+
+  answer = async () => json(500, { error: "fan-out stopped" });
+  expect(await broadcast({ rig: "other", text: "hello", host: "box2" })).toMatchObject({ status: 202, data: { outcome: "unconfirmed", remoteStatus: 500 } });
+
+  answer = async () => new Response("not JSON", { status: 200 });
+  expect(await broadcast({ rig: "other", text: "hello", host: "box2" })).toMatchObject({ status: 202, data: { outcome: "unconfirmed" } });
+
+  answer = async () => { throw failWith("ECONNREFUSED"); };
+  const refused = await broadcast({ rig: "other", text: "hello", host: "box2" });
+  expect(refused).toMatchObject({ status: 502, data: { ok: false, outcome: "unavailable" } });
+  expect(refused.data.error).toContain("nothing was sent there");
+
+  answer = async () => json(400, { error: "Missing required field: text" });
+  expect(await broadcast({ rig: "other", text: "hello", host: "box2" })).toMatchObject({ status: 502, data: { outcome: "refused", remoteStatus: 400 } });
+
+  answer = async () => json(401, { error: "unauthorized" });
+  expect(await broadcast({ rig: "other", text: "hello", host: "box2" })).toMatchObject({ status: 502, data: { outcome: "auth-failed", remoteStatus: 401 } });
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
+// That machine's sign-it warning for an unsigned broadcast names a declared-sender `rig queue create --destination <seat>`.
+// Run where this answer is read, it would make the task on this machine, so the relay gives the relayed form instead, as a
+// relayed send's notice is, keeping "Held for delivery" when nothing has arrived there yet.
+it("an unsigned relayed broadcast's sign-it warning never tells this machine's reader to create the task here", async () => {
+  const signIt = "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way "
+    + "of knowing who sent it. Follow up and sign it: send it as a declared sender, `rig queue create --source <you>@external "
+    + "--destination <seat> --summary \"<one line>\" --body-file <file>`.";
+  const result = (sent: boolean, warning: string) => async () => json(200, { total: 1, sent: sent ? 1 : 0, failed: 0,
+    results: [{ ok: true, sessionName: "worker-a@other", sent }], warning });
+  answer = result(true, signIt);
+  const delivered = await broadcast({ sessions: ["worker-a@other"], text: "hello", host: "box2" });
+  expect(delivered).toMatchObject({ status: 200, data: { host: "box2", sent: 1 } });
+  expect(delivered.data.warning).toMatch(/^Delivered without sender identity/);
+  expect(delivered.data.warning).toContain("rig attach --self");
+  expect(delivered.data.warning).not.toContain("rig queue create");
+
+  answer = result(false, signIt.replace(/^Delivered/, "Held for delivery"));
+  const held = await broadcast({ rig: "other", text: "hello", host: "box2" });
+  expect(held.data.warning).toMatch(/^Held for delivery without sender identity/);
+  expect(held.data.warning).not.toContain("rig queue create");
+
+  // A partial answer rides as `remote` on the unconfirmed path: the same relayed form there.
+  answer = async () => json(500, { error: "fan-out stopped", sent: 1, warning: signIt });
+  const partial = await broadcast({ rig: "other", text: "hello", host: "box2" });
+  expect(partial).toMatchObject({ status: 202, data: { outcome: "unconfirmed", remote: { error: "fan-out stopped" } } });
+  expect(JSON.stringify(partial.data)).not.toContain("rig queue create");
+
+  // A signed broadcast gets no sign-it warning there; any warning it has is that machine's own, left as given.
+  answer = result(true, "Seat worker-a@other was busy; sent after it went idle.");
+  const signed = await broadcast({ sessions: ["worker-a@other"], text: "hello", host: "box2" }, "sender-a@team");
+  expect(signed.data.warning).toBe("Seat worker-a@other was busy; sent after it went idle.");
+});
+
+it("an unknown or ssh-registered machine is refused before any connection; the existing 400s come first", async () => {
+  expect(await broadcast({ rig: "other", text: "hello", host: "box9" })).toMatchObject({ status: 404, data: { error: "unknown_host" } });
+  expect(await broadcast({ rig: "other", text: "hello", host: "box3" })).toMatchObject({ status: 409, data: { error: "unsupported_transport" } });
+  expect(await broadcast({ rig: "other", host: "box2" })).toMatchObject({ status: 400 });
+  expect(await broadcast({ rig: "other", text: "hello", host: "box2", typeWithoutChecking: true })).toMatchObject({ status: 400 });
+  expect(calls).toHaveLength(0);
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
+it("no host, or one naming this machine, is today's local broadcast", async () => {
+  for (const host of [undefined, "local", "host-self"]) {
+    local.broadcast.mockClear();
+    const out = await broadcast({ rig: "other", text: "hello", ...(host ? { host } : {}) }, "sender-a@team");
+    expect(out.status).toBe(200);
+    expect(local.broadcast).toHaveBeenCalledTimes(1);
+    expect(local.broadcast.mock.calls[0]![0]).toEqual({ rig: "other" });
   }
   expect(calls).toHaveLength(0);
 });
@@ -372,4 +638,122 @@ it("still sends to an unlisted seat named by its tmux session, and when that mac
   calls = [];
   await send({ session: "lead-tmux", text: "hello", host: "box2" }, "sender-a@team");
   expect(calls.map((c) => c.method)).toEqual(["POST"]);
+});
+
+// A broadcast holds the same choice for a seat known by two names (#4692 r1): left out by either name, and a rig broadcast that
+// could reach a seat listed by its tmux session name sends nothing.
+it("leaves a named seat out under the other name that machine knows it by, and asks only about names that aren't listed", async () => {
+  answer = withSeats({ "lead-tmux": LEAD, "worker-tmux": WORKER }, fanned("worker-tmux"));
+  const out = await broadcast({ sessions: ["lead-tmux", "worker-tmux"], text: "private words", host: "box4" }, "sender-a@team");
+  expect(out).toMatchObject({ status: 200, data: { total: 2, sent: 1, failed: 1 } });
+  expect(out.data.results).toContainEqual(expect.objectContaining({ sessionName: "lead-tmux", sent: false, reason: "protected_target" }));
+  expect(calls.filter((c) => c.method === "POST").map((c) => c.body.sessions)).toEqual([["worker-tmux"]]);
+  expect(JSON.stringify(out.data)).not.toContain("private words");
+});
+
+it("a rig broadcast that could reach a seat listed by its tmux session name sends nothing; another rig, or a seat it can't place, goes", async () => {
+  answer = withSeats({ "lead-tmux": LEAD }, fanned("worker-a@other"));
+  const ops = await broadcast({ rig: "team", text: "private words", host: "box5" }, "sender-a@team");
+  expect(ops).toMatchObject({ status: 403, data: { error: "protected_target", sent: 0 } });
+  expect(ops.data.detail).toContain("lead-tmux");
+  expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
+  expect(await broadcast({ rig: "other", text: "hello", host: "box5" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+  // A whole-machine broadcast reaches every listed seat, whatever its rig: nothing is sent, and nothing needs looking up.
+  calls = [];
+  expect(await broadcast({ text: "private words", host: "box5" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(calls).toHaveLength(0);
+  // That machine can't place the listed name: not knowing refuses nothing.
+  answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@team")();
+  expect(await broadcast({ rig: "team", text: "hello", host: "box5" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+});
+
+// #4718 r2 F1: a listed seat's rig and pod come from that machine's own record of the seat, never from the spelling of the
+// listed name. An attached terminal's name can carry an "@" while its seat is in another rig.
+const ATTACHED = { rig_name: "team", logical_id: "ops.alice", current_occupant: "alice@laptop" };
+
+it("a rig or pod broadcast holds a seat listed by its attached terminal's name, by the rig and pod that machine places it in", async () => {
+  answer = withSeats({ "alice@laptop": ATTACHED }, fanned("worker-a@team"));
+  for (const scope of [{ rig: "team" }, { pod: "ops", rig: "team" }, { pod: "ops" }]) {
+    const out = await broadcast({ ...scope, text: "private words", host: "box6" }, "sender-a@team");
+    expect(out).toMatchObject({ status: 403, data: { error: "protected_target", sent: 0 } });
+    expect(out.data.detail).toContain("alice@laptop");
+  }
+  expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
+  expect(calls.map((c) => c.url)).toContain("http://box6.test:7433/api/seat/status/alice%40laptop");
+  // The name's "@" part isn't a rig there, and another pod in the seat's rig doesn't reach it: both go.
+  expect(await broadcast({ rig: "laptop", text: "hello", host: "box6" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+  expect(await broadcast({ pod: "dev", rig: "team", text: "hello", host: "box6" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+  expect(calls.filter((c) => c.method === "POST")).toHaveLength(2);
+});
+
+it("when that machine can't place a listed seat, an ordinary address decides its rig and pod; any other name isn't counted", async () => {
+  answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@team")();
+  // lead-desk@team on box4: in rig team, and its address starts with pod "lead".
+  expect(await broadcast({ pod: "lead", rig: "team", text: "private words", host: "box4" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "ops", rig: "team", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+  // lead-tmux on box5 isn't an address: not knowing refuses nothing.
+  expect(await broadcast({ pod: "lead", text: "hello", host: "box5" }, "sender-a@team")).toMatchObject({ status: 200 });
+});
+
+// #4718 r2 F2: with a wait, a caller that goes away stops the request to that machine, whose own fan-out then doesn't type into
+// a seat it hadn't started on. Without one, the request runs on, as a local fan-out does.
+const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+
+it("a waiting broadcast's caller going away cancels the request to that machine", async () => {
+  answer = (call) => new Promise((_resolve, reject) => {
+    const stop = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    if (call.signal?.aborted) stop(); else call.signal?.addEventListener("abort", stop, { once: true });
+  });
+  const caller = new AbortController();
+  const pending = app.request("/api/transport/broadcast", { method: "POST", signal: caller.signal,
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
+    body: JSON.stringify({ sessions: ["worker-a@other"], text: "hello", host: "box2", waitForIdleMs: 60_000 }) });
+  await settle();
+  const post = calls.find((c) => c.method === "POST")!;
+  expect(post.body).toMatchObject({ waitForIdleMs: 60_000 });
+  expect(post.signal?.aborted).toBe(false);
+  caller.abort();
+  const res = await pending;
+  expect(post.signal?.aborted).toBe(true);
+  expect(res.status).toBe(202);
+});
+
+it("a broadcast without a wait runs on at that machine after its caller goes away", async () => {
+  let finish!: () => void;
+  answer = () => new Promise((resolve) => { finish = () => resolve(json(200, { total: 1, sent: 1, failed: 0,
+    results: [{ ok: true, sessionName: "worker-a@other", sent: true }] })); });
+  const caller = new AbortController();
+  const pending = app.request("/api/transport/broadcast", { method: "POST", signal: caller.signal,
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
+    body: JSON.stringify({ sessions: ["worker-a@other"], text: "hello", host: "box2" }) });
+  await settle();
+  caller.abort();
+  await settle();
+  const post = calls.find((c) => c.method === "POST")!;
+  expect(post.signal?.aborted).toBe(false);
+  finish();
+  const res = await pending;
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ host: "box2", sent: 1 });
+});
+
+// #4718 r3: two ways the group check could miss a listed seat that machine's pod broadcast still reaches.
+it("reads an empty rig as no rig, as that machine's pod broadcast does, by its seat record and by an ordinary address", async () => {
+  // By that machine's seat record (lead-desk@team is in pod lead of rig team).
+  answer = withSeats({ "lead-desk@team": LEAD }, fanned("worker-a@other"));
+  expect(await broadcast({ pod: "lead", rig: "", text: "private words", host: "box4" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "lead", rig: "other", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+  // When that machine can't place it, by the listed address.
+  answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@other")();
+  expect(await broadcast({ pod: "lead", rig: "", text: "private words", host: "box4" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "lead", rig: "other", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+});
+
+it("counts a listed address whose member part is the pod itself (lead@team for pod lead) when that machine can't place it", async () => {
+  answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@team")();
+  const held = await broadcast({ pod: "lead", rig: "team", text: "private words", host: "box7" }, "sender-a@team");
+  expect(held).toMatchObject({ status: 403, data: { error: "protected_target" } });
+  expect(held.data.detail).toContain("lead@team");
+  expect(await broadcast({ pod: "lead", text: "private words", host: "box7" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "ops", rig: "team", text: "hello", host: "box7" }, "sender-a@team")).toMatchObject({ status: 200 });
 });

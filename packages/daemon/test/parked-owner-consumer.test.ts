@@ -184,6 +184,34 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
     expect(store.appended.some((a) => a.note.startsWith(RESERVE_PREFIX))).toBe(true);
   });
 
+  it("#4712: a held row whose blocker waits in a loop is named with its loop and how to break it", async () => {
+    const store = new RowStore();
+    store.openIds = () => ["qitem-loop-x"];
+    const seat = parkedSeat({
+      obligations: {
+        items: [],
+        held: [{ qitemId: "qitem-loop-x", healthy: false, blockedOn: "qitem-loop-y",
+          wake: { kind: "blocker", ref: "qitem-loop-y", live: false, unconsumed: false,
+            blockerLoop: ["qitem-loop-y", "qitem-loop-x", "qitem-loop-y"] } }],
+      },
+    });
+    const result = await makeParkedOwnerConsumerPolicy(makeDeps([seat], store)).evaluate(makeJob());
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect(result.message).toContain("qitem-loop-x is in a blocker loop (qitem-loop-y -> qitem-loop-x -> qitem-loop-y)");
+    expect(result.message).toContain("Close one row in the loop, or re-park it");
+  });
+
+  it("a held row without a loop gets no loop note", async () => {
+    const store = new RowStore();
+    store.openIds = () => ["qitem-held-unhealthy-1"];
+    const seat = parkedSeat({ obligations: { items: [], held: [{ qitemId: "qitem-held-unhealthy-1", healthy: false }] } });
+    const result = await makeParkedOwnerConsumerPolicy(makeDeps([seat], store)).evaluate(makeJob());
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect(result.message).not.toContain("blocker loop");
+  });
+
   it("emits the stable wake-or-escalate capability name without historical slice shorthand", async () => {
     const result = await makeParkedOwnerConsumerPolicy(
       makeDeps([parkedSeat()], new RowStore()),
@@ -432,6 +460,16 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
       .toMatchObject({ action: "send", notes: { evidence: "activity-unknown; reminder-fail-open" } });
     const bare = parkedSeat({ obligations: { items: [], held: [{ qitemId: "q-h", healthy: true }] } });
     expect(JSON.stringify((await makeParkedOwnerConsumerPolicy(makeDeps([bare], store)).evaluate(makeJob())).notes)).toMatch(/no[-_]park[-_]driving/);
+  });
+
+  it("a seat signed out of its provider gets no reminder until it signs in; not knowing reminds as before", async () => {
+    const store = new RowStore();
+    const held = await makeParkedOwnerConsumerPolicy({ ...makeDeps([parkedSeat()], store), seatSignedOut: () => true }).evaluate(makeJob());
+    expect(held.action).not.toBe("send");
+    expect(JSON.stringify(held.notes)).toMatch(/signed-out-awaiting-sign-in/);
+    const unknown = await makeParkedOwnerConsumerPolicy({ ...makeDeps([parkedSeat()], store),
+      seatSignedOut: () => { throw new Error("activity store unreadable"); } }).evaluate(makeJob());
+    expect(unknown.action).toBe("send");
   });
 
   it("refusal vs generic: reconciliation lands the refusal on the ROW (durable cell); a generic failure lands the ladder vocabulary instead", async () => {
@@ -1128,7 +1166,8 @@ describe("a queue-only seat and the parked-owner reminder (#3076)", () => {
       const deliver = makeWatchdogDeliver({ sessionTransport: { send: async (session: string) => { typed.push(session); return { ok: true }; } },
         isQueueOnlySeat: () => true,
         createQueueRow: async (row: { qitemId: string }) => { rows.push(row.qitemId); return { qitemId: row.qitemId, state: "pending" }; } } as never);
-      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(db), additionalPolicies: [policy], deliver });
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(db), additionalPolicies: [policy],
+        deliver, resolveTargetGeneration: () => "gen-1" });
       await engine.evaluate(jobs.getByIdOrThrow(job.jobId));
       expect(typed).toEqual([]);
       expect(rows).toEqual([]);

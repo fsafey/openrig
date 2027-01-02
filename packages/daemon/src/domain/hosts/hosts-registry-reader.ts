@@ -38,6 +38,10 @@ export interface SshHostEntry {
   queue_pull?: true;
   /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
   queue_pull_as?: string;
+  /** #5755: the installation on that machine its commands use (home, CLI, daemon address). MIRRORS the CLI twin. */
+  remote_home?: string;
+  remote_cli?: string;
+  remote_url?: string;
   notes?: string;
 }
 
@@ -58,6 +62,11 @@ export interface HttpHostEntry {
   headers_carried?: readonly string[];
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
+  /** #3269: `rig queue pull` fetches this side's rows from that host over `url`, with this entry's bearer (a paired
+   *  machine's operator token) and headers. MIRRORS the CLI twin (host-registry.ts). */
+  queue_pull?: true;
+  /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
+  queue_pull_as?: string;
   /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
   typing_off?: string[];
   notes?: string;
@@ -126,8 +135,84 @@ const KNOWN_TRANSPORTS = new Set(["ssh", "http"]);
 /** #3269: the address keys a pull receiver refuses: it is never called, so an address belongs on an ssh or http entry. */
 const PULL_RECEIVER_ADDRESS_FIELDS = ["target", "url", "user", "bearer_env", "bearer_file"] as const;
 
-/** #3269: the pull runs over ssh, so only an ssh entry may opt into pulling from its host. */
-const SSH_ONLY_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+/** #3269: the pull runs over ssh, or over http with the entry's bearer (a paired machine's operator token), so only an
+ *  ssh or http entry may opt into pulling from its host. MIRRORS the CLI twin (host-registry.ts). */
+const PULL_SOURCE_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+
+/** #5755: the settings that name the installation an ssh entry's commands use. MIRRORS the CLI twin (host-registry.ts). */
+const REMOTE_INSTALLATION_FIELDS = ["remote_home", "remote_cli", "remote_url"] as const;
+
+/** #5755: whether `url` is a daemon origin the CLI there reaches unchanged: an http origin with a port other than 80, or an
+ *  https origin with or without a port, with at most one root slash; never a path, query, fragment, credentials, port 0 or
+ *  backslash. MIRRORS the CLI twin (host-registry.ts), which says why. */
+function isReachableDaemonOrigin(url: unknown): url is string {
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\\\s\x00-\x1f\x7f]+\/?$/.test(url)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") return false;
+  if (parsed.port === "0") return false;
+  return parsed.protocol === "https:" || (parsed.protocol === "http:" && parsed.port !== "");
+}
+
+/** #5755: an ssh entry's remote installation settings, as data: absolute paths and a daemon origin, with no control
+ *  characters. MIRRORS the CLI twin (host-registry.ts), refusal text included. */
+function remoteInstallationFields(entry: Record<string, unknown>, prefix: string):
+  { ok: true; fields: { remote_home?: string; remote_cli?: string; remote_url?: string } } | { ok: false; error: string } {
+  const fields: { remote_home?: string; remote_cli?: string; remote_url?: string } = {};
+  for (const key of ["remote_home", "remote_cli"] as const) {
+    const value = entry[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value.startsWith("/") || /[\x00-\x1f\x7f]/.test(value)) {
+      return { ok: false, error: `${prefix}.${key}: optional, but if present must be an absolute path on that machine, with no control characters` };
+    }
+    fields[key] = value;
+  }
+  const url = entry["remote_url"];
+  if (url !== undefined) {
+    if (!isReachableDaemonOrigin(url)) {
+      return { ok: false, error: `${prefix}.remote_url: optional, but if present must be the origin of that machine's daemon, as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an optional port, and at most one slash after it (no path, query, fragment, credentials or spaces)` };
+    }
+    fields.remote_url = url;
+  }
+  return { ok: true, fields };
+}
+
+/** #3269: an ssh or http entry's queue_pull and queue_pull_as, checked alike. MIRRORS the CLI twin (host-registry.ts). */
+function queuePullFields(entry: Record<string, unknown>, prefix: string):
+  { ok: true; fields: { queue_pull?: true; queue_pull_as?: string } } | { ok: false; error: string } {
+  // `queue_pull: false` says the same as no key, so it is dropped rather than written back.
+  const queuePull = entry["queue_pull"];
+  if (queuePull !== undefined && typeof queuePull !== "boolean") {
+    return { ok: false, error: `${prefix}.queue_pull: optional, but if present must be true or false` };
+  }
+  // queue_pull_as names this host on the sender, so it earns the same rules as a host id.
+  const queuePullAs = entry["queue_pull_as"];
+  if (queuePullAs !== undefined) {
+    if (queuePull !== true) {
+      return { ok: false, error: `${prefix}.queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)` };
+    }
+    if (typeof queuePullAs !== "string" || queuePullAs.trim() === "") {
+      return { ok: false, error: `${prefix}.queue_pull_as: optional, but if present must be a non-empty string` };
+    }
+    if (RESERVED_HOST_IDS.has(queuePullAs)) {
+      return {
+        ok: false,
+        error: `${prefix}.queue_pull_as: '${queuePullAs}' is a reserved host id (reserved set: ${[...RESERVED_HOST_IDS].sort().join(", ")}). It names this host as a pull receiver, so it can never be one of these.`,
+      };
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(queuePullAs)) {
+      return {
+        ok: false,
+        error: `${prefix}.queue_pull_as: '${queuePullAs}' is not a valid host id. Allowed: letters, digits, dot, underscore, dash (starting with a letter or digit).`,
+      };
+    }
+  }
+  return { ok: true, fields: { ...(queuePull === true ? { queue_pull: true as const } : {}), ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}) } };
+}
 
 export function defaultHostRegistryPath(): string {
   return getDefaultOpenRigPath("hosts.yaml");
@@ -264,6 +349,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
+    if (transport !== "ssh") {
+      for (const key of REMOTE_INSTALLATION_FIELDS) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: only an ssh entry runs a CLI on that machine, so only an ssh entry takes ${key}` };
+        }
+      }
+    }
     if (isReverse) {
       // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
       for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
@@ -306,10 +398,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         }
       }
     }
-    if (transport !== "ssh") {
-      for (const key of SSH_ONLY_QUEUE_FIELDS) {
+    if (transport !== "ssh" && transport !== "http") {
+      for (const key of PULL_SOURCE_QUEUE_FIELDS) {
         if (entry[key] !== undefined) {
-          return { ok: false, error: `${prefix}.${key}: only an ssh entry can pull queue rows from its host (the pull runs over ssh)` };
+          return { ok: false, error: `${prefix}.${key}: only an ssh or http entry can pull queue rows from its host (the pull runs over ssh, or over http with the entry's bearer)` };
         }
       }
     }
@@ -329,33 +421,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (user !== undefined && (typeof user !== "string" || user.trim() === "")) {
         return { ok: false, error: `${prefix}.user: optional, but if present must be a non-empty string` };
       }
-      // `queue_pull: false` says the same as no key, so it is dropped rather than written back.
-      const queuePull = entry["queue_pull"];
-      if (queuePull !== undefined && typeof queuePull !== "boolean") {
-        return { ok: false, error: `${prefix}.queue_pull: optional, but if present must be true or false` };
-      }
-      // queue_pull_as names this host on the sender, so it earns the same rules as a host id.
-      const queuePullAs = entry["queue_pull_as"];
-      if (queuePullAs !== undefined) {
-        if (queuePull !== true) {
-          return { ok: false, error: `${prefix}.queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)` };
-        }
-        if (typeof queuePullAs !== "string" || queuePullAs.trim() === "") {
-          return { ok: false, error: `${prefix}.queue_pull_as: optional, but if present must be a non-empty string` };
-        }
-        if (RESERVED_HOST_IDS.has(queuePullAs)) {
-          return {
-            ok: false,
-            error: `${prefix}.queue_pull_as: '${queuePullAs}' is a reserved host id (reserved set: ${[...RESERVED_HOST_IDS].sort().join(", ")}). It names this host as a pull receiver, so it can never be one of these.`,
-          };
-        }
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(queuePullAs)) {
-          return {
-            ok: false,
-            error: `${prefix}.queue_pull_as: '${queuePullAs}' is not a valid host id. Allowed: letters, digits, dot, underscore, dash (starting with a letter or digit).`,
-          };
-        }
-      }
+      const pull = queuePullFields(entry, prefix);
+      if (!pull.ok) return pull;
+      const installation = remoteInstallationFields(entry, prefix);
+      if (!installation.ok) return installation;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -363,8 +432,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         target,
         ...(user !== undefined ? { user: user as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
-        ...(queuePull === true ? { queue_pull: true as const } : {}),
-        ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}),
+        ...pull.fields,
+        ...installation.fields,
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {
@@ -394,6 +463,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
       const typingOff = typingOffList(entry, prefix);
       if (!typingOff.ok) return typingOff;
+      const pull = queuePullFields(entry, prefix);
+      if (!pull.ok) return pull;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -404,11 +475,19 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
         ...(typingOff.value ? { typing_off: typingOff.value } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
+        ...pull.fields,
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     }
   }
   return { ok: true, registry: { hosts: validated, pullReceivers, ...(reverseHosts.length > 0 ? { reverseHosts } : {}) } };
+}
+
+/** A directory-only machine's `/api/hosts` id: `directory:<machine id>`. A colon is never in a registry id, so it can't be
+ *  taken for an alias; resolving it says what it is, never that the machine is gone. Mirrored in the daemon/CLI twin. */
+export const DIRECTORY_HOST_PREFIX = "directory:";
+export function directoryHostRefusal(id: string): string {
+  return `'${id}' is listed in the network's directory, but this machine has no route to it yet. Pair or link it here to act on it.`;
 }
 
 /** Resolve a host id for placement. Unknown id names the requested id and
@@ -419,6 +498,7 @@ export function resolveHost(
   id: string,
   learnedBindings?: Record<string, { hostId: string }>,
 ): HostResolution {
+  if (id.startsWith(DIRECTORY_HOST_PREFIX)) return { ok: false, error: directoryHostRefusal(id) };
   // alias -> id -> transport. The human alias is the intentional handle, so an `id` match is tried
   // across the WHOLE registry before any join key — that tiebreak is defined rather than accidental,
   // even though a collision with a random self-id is near-impossible. A registry-declared `hostId`

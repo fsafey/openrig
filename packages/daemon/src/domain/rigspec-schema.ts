@@ -34,6 +34,7 @@ import { normalizeSeatEnv, validateSeatEnv } from "./seat-env.js";
 import { validatePermissionPolicyRef } from "./permission-policy/policy-ref.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import { validateStartupBlock, normalizeStartupBlock } from "./startup-validation.js";
+import { normalizeRigSpecWatchdogs, validateRigSpecWatchdogs } from "./rigspec-watchdogs.js";
 import { COMPOSE_PROJECT_NAME_PATTERN, deriveComposeProjectName } from "./compose-project-name.js";
 import * as path from "node:path";
 
@@ -69,12 +70,13 @@ const VALID_WORKSPACE_KINDS = new Set<string>(WORKSPACE_KINDS as readonly string
 const RIG_KEYS = new Set([
   "version", "name", "summary", "culture_file", "permission_policy", "managed_blocks", "docs",
   "startup", "services", "workspace", "pods", "edges", "non_interruptive", "seat_slice", "env", "default_onboarding_pack",
+  "watchdogs",
 ]);
-const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
+const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start", "on_demand"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
-  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
-  "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start",
+  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_deny_instead_of_prompting", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
+  "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start", "on_demand",
   "agent_file", "append_system_prompt_file", "plugin_dirs", "plugin_channels",
 ]);
 const EDGE_KEYS = new Set(["kind", "from", "to"]);
@@ -262,6 +264,11 @@ export class RigSpecSchema {
           }
         }
       }
+      // #4398: targets resolve like edges, against this rig's members.
+      if (obj["watchdogs"] !== undefined) errors.push(...validateRigSpecWatchdogs(obj["watchdogs"], allQualifiedIds));
+    }
+    if (obj["watchdogs"] !== undefined && (!obj["pods"] || !Array.isArray(obj["pods"]))) {
+      errors.push(...validateRigSpecWatchdogs(obj["watchdogs"], null));
     }
 
     return { valid: errors.length === 0, errors, ...(advisories.length ? { advisories } : {}) };
@@ -302,6 +309,7 @@ export class RigSpecSchema {
       startup: raw["startup"] ? normalizeStartupBlock(raw["startup"]) : undefined,
       services: raw["services"] ? normalizeServicesBlock(raw["services"], raw["name"] as string) : undefined,
       workspace: raw["workspace"] ? this.normalizeWorkspace(raw["workspace"]) : undefined,
+      ...(Array.isArray(raw["watchdogs"]) ? { watchdogs: normalizeRigSpecWatchdogs(raw["watchdogs"]) } : {}),
       pods,
       edges,
     };
@@ -502,6 +510,10 @@ function validatePod(pod: Record<string, unknown>, index: number, podIds: Set<st
   if (pod["cold_start"] !== undefined && typeof pod["cold_start"] !== "boolean") {
     errors.push(`${prefix}.cold_start: must be a boolean`);
   }
+  // On demand: the pod's seats sleep once their work is done, and new work wakes them
+  if (pod["on_demand"] !== undefined && typeof pod["on_demand"] !== "boolean") {
+    errors.push(`${prefix}.on_demand: must be a boolean`);
+  }
 
   // members
   if (!pod["members"] || !Array.isArray(pod["members"])) {
@@ -587,6 +599,10 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_permissions: only valid when runtime is "claude-code"`);
     try { validateClaudePermissionRules(member["claude_permissions"], `${prefix}.claude_permissions`); }
     catch (error) { errors.push((error as Error).message); }
+  }
+  if (member["claude_deny_instead_of_prompting"] !== undefined) {
+    if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_deny_instead_of_prompting: only valid when runtime is "claude-code"`);
+    if (typeof member["claude_deny_instead_of_prompting"] !== "boolean") errors.push(`${prefix}.claude_deny_instead_of_prompting: expected a Boolean`);
   }
   if (member["claude_auto_mode"] !== undefined) {
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_auto_mode: only valid when runtime is "claude-code"`);
@@ -712,6 +728,9 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
   // #2829 slice 1 — opt-in queue-driven cold start for this seat
   if (member["cold_start"] !== undefined && typeof member["cold_start"] !== "boolean") {
     errors.push(`${prefix}.cold_start: must be a boolean`);
+  }
+  if (member["on_demand"] !== undefined && typeof member["on_demand"] !== "boolean") {
+    errors.push(`${prefix}.on_demand: must be a boolean`);
   }
 
   // #2940: keep_alive is a plain opt-in. Valid on every runtime, terminal included: the one-seat launch that recovers a
@@ -1413,6 +1432,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     permissionPolicy: m["permission_policy"] as string | undefined,
     ...(m["claude_permissions"] === undefined ? {} : { claudePermissions: validateClaudePermissionRules(m["claude_permissions"]) }),
     ...(m["claude_auto_mode"] === undefined ? {} : { claudeAutoMode: validateClaudeAutoMode(m["claude_auto_mode"]) }),
+    ...(m["claude_deny_instead_of_prompting"] === undefined ? {} : { claudeDenyInsteadOfPrompting: m["claude_deny_instead_of_prompting"] as boolean }),
     ...(m["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(m["claude_token"], "claude_token") }),
     ...(m["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(m["claude_mcp"]) }),
     ...(m["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(m["codex_permissions"]) }),
@@ -1441,6 +1461,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     ...(Array.isArray(m["plugin_dirs"]) ? { pluginDirs: m["plugin_dirs"] as string[] } : {}),
     ...(Array.isArray(m["plugin_channels"]) ? { pluginChannels: m["plugin_channels"] as string[] } : {}),
     ...(m["cold_start"] === undefined ? {} : { coldStart: m["cold_start"] as boolean }),
+    ...(m["on_demand"] === undefined ? {} : { onDemand: m["on_demand"] as boolean }),
   }));
 
   const edges = Array.isArray(raw["edges"])
@@ -1472,6 +1493,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     } : undefined,
     startup: raw["startup"] ? normalizeStartupBlock(raw["startup"]) : undefined,
     ...(raw["cold_start"] === undefined ? {} : { coldStart: raw["cold_start"] as boolean }),
+    ...(raw["on_demand"] === undefined ? {} : { onDemand: raw["on_demand"] as boolean }),
     members,
     edges,
   };
@@ -1550,6 +1572,10 @@ export class LegacyRigSpecSchema {
           if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_permissions: only valid when runtime is "claude-code"`);
           try { validateClaudePermissionRules(node["claude_permissions"], `nodes.${nodeWhere}.claude_permissions`); }
           catch (error) { errors.push((error as Error).message); }
+        }
+        if (node["claude_deny_instead_of_prompting"] !== undefined) {
+          if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_deny_instead_of_prompting: only valid when runtime is "claude-code"`);
+          if (typeof node["claude_deny_instead_of_prompting"] !== "boolean") errors.push(`nodes.${nodeWhere}.claude_deny_instead_of_prompting: expected a Boolean`);
         }
         if (node["claude_auto_mode"] !== undefined) {
           if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_auto_mode: only valid when runtime is "claude-code"`);
@@ -1652,6 +1678,7 @@ export class LegacyRigSpecSchema {
       advisor: typeof n["advisor"] === "string" && n["advisor"].trim() ? n["advisor"].trim() : undefined,
       ...(n["claude_permissions"] === undefined ? {} : { claudePermissions: validateClaudePermissionRules(n["claude_permissions"]) }),
       ...(n["claude_auto_mode"] === undefined ? {} : { claudeAutoMode: validateClaudeAutoMode(n["claude_auto_mode"]) }),
+      ...(n["claude_deny_instead_of_prompting"] === undefined ? {} : { claudeDenyInsteadOfPrompting: n["claude_deny_instead_of_prompting"] as boolean }),
       ...(n["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(n["claude_token"], "claude_token") }),
       ...(n["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(n["claude_mcp"]) }),
       ...(n["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(n["codex_permissions"]) }),

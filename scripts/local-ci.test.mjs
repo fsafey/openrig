@@ -64,13 +64,15 @@ test('production plan contains every suite, package inventory and full scenario 
   const { root } = fixture(t);
   const stages = localStages(root, root, 'unix:///selected/docker.sock', () => ({ sha256: 'signed-copy-hash' }));
   assert.deepEqual(stages.map(stage => stage.name), [
-    'install', 'build', 'lint', 'repo-tests', 'test-daemon', 'test-cli', 'test-tui', 'test-ui',
-    'pack-cli', 'pack-daemon', 'pack-tui', 'installed-scenarios',
+    'fork-sync', 'install', 'build', 'lint', 'repo-tests', 'test-daemon', 'test-cli', 'test-tui', 'test-ui', 'test-work-rules', 'test-studio',
+    'pack-cli', 'pack-daemon', 'pack-tui', 'installed-scenarios', 'studio-browser',
   ]);
+  assert.deepEqual(stages[0].argv.slice(0, 4), ['node', 'scripts/fork-sync.mjs', 'verify', '--target']);
+  assert.match(stages[0].argv[4], /^[0-9a-f]{40}$/);
   for (const stage of stages) {
     assert.deepEqual(Object.keys(stage.env).sort(), (stage.name.startsWith('test-')
-      ? ['HOME', 'PATH', 'TMPDIR', 'TMUX_TMPDIR', 'OPENRIG_CI_PS_COPY_SHA256', 'OPENRIG_CI_PS_PROVENANCE', 'CI', 'TERM']
-      : stage.name === 'installed-scenarios' ? ['HOME', 'PATH', 'TMPDIR', 'CI', 'TERM', 'DOCKER_HOST']
+      ? ['HOME', 'PATH', 'TMPDIR', 'TMUX_TMPDIR', 'OPENRIG_CI_PS_COPY_SHA256', 'OPENRIG_CI_PS_PROVENANCE', 'CI', 'TERM', ...(stage.name === 'test-studio' ? ['STUDIO_UI_NO_BROWSER'] : [])]
+      : ['installed-scenarios', 'studio-browser'].includes(stage.name) ? ['HOME', 'PATH', 'TMPDIR', 'CI', 'TERM', 'DOCKER_HOST']
       : ['HOME', 'PATH', 'TMPDIR', 'CI', 'TERM']).sort());
   }
   const repo = stages.find(stage => stage.name === 'repo-tests');
@@ -80,7 +82,9 @@ test('production plan contains every suite, package inventory and full scenario 
   assert.equal(suite.env.OPENRIG_CI_PS_COPY_SHA256, 'signed-copy-hash');
   assert.equal(suite.argv[0], '/usr/bin/sandbox-exec');
   assert.match(suite.argv[7], /process-probe.*export PATH/s);
-  assert.deepEqual(stages.at(-1).argv, ['bash', 'scripts/run-pr-scenarios.sh', '--local']);
+  assert.deepEqual(stages.at(-2).argv, ['bash', 'scripts/run-pr-scenarios.sh', '--local']);
+  assert.equal(stages.find(stage => stage.name === 'test-studio').env.STUDIO_UI_NO_BROWSER, '1');
+  assert.deepEqual(stages.at(-1).argv, ['bash', 'scripts/local-studio-browser.sh']);
 });
 
 test('post-install ownership rejection marks stage failed and stops execution', t => {
@@ -167,4 +171,34 @@ test('stage preparation failure invalidates stale PASS before preparation starts
   assert.equal(receipt.status, 'FAIL');
   assert.match(receipt.error, /ps preparation failed/);
   assert.equal(stored(options.root).status, 'FAIL');
+});
+
+test('a scoped registry install can coexist with workspace links but cannot substitute for one', async t => {
+  const { checkDependencyRoot } = await import('./gate-lane-hermeticity.mjs');
+  const { symlinkSync } = await import('node:fs');
+  const { root } = fixture(t);
+  const scope = join(root, 'node_modules/@openrig');
+  mkdirSync(join(scope, 'studio/node_modules/semver'), { recursive: true });
+  mkdirSync(join(root, 'packages/studio'), { recursive: true });
+  symlinkSync('../../packages/studio', join(scope, 'studio-ui'));
+  const registry = { resolved: 'https://registry.npmjs.org/@openrig/studio/-/studio-1.tgz', integrity: 'fixture' };
+  const packages = {
+    '': { workspaces: ['packages/studio'] },
+    'packages/studio': { name: '@openrig/studio-ui' },
+    'node_modules/@openrig/studio-ui': { link: true, resolved: 'packages/studio' },
+    'node_modules/@openrig/studio': registry,
+    'node_modules/@openrig/studio/node_modules/semver': { inBundle: true },
+  };
+  const check = () => {
+    writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ packages }));
+    return checkDependencyRoot(root, { log() {} });
+  };
+  assert.equal(check().checked, 1);
+  packages['node_modules/@openrig/studio-ui'] = registry;
+  assert.throws(check, /no lock-derived workspace target/);
+  delete packages['node_modules/@openrig/studio-ui'];
+  assert.throws(check, /zero scoped/);
+  symlinkSync('../../packages/studio', join(scope, 'studio-apps'));
+  packages['node_modules/@openrig/studio-apps'] = registry;
+  assert.throws(check, /installed in this worktree/);
 });

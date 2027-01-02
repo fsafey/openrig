@@ -6,6 +6,35 @@ Main requires an up-to-date PR and the `local-ci` commit status. Branch protecti
 also applies to administrators, with force-push and deletion disabled. No admin
 merge bypass is part of this workflow.
 
+## Sync upstream
+
+Use the main branch for updates. A release tag can point at a separate branch whose version changes land on main later under new commit IDs. Merging that branch makes Git try to reconcile the same release twice.
+
+In a fresh sibling worktree on a `codex/` branch based on the fetched `origin/main`, run
+
+```sh
+git fetch --no-tags upstream main
+target=$(git rev-parse upstream/main)
+node scripts/fork-sync.mjs preview --target "$target"
+```
+
+The preview compares commits without changing your checkout. It lists conflicting paths separately from files that changed on both sides and merged cleanly. Review both lists. Exit 1 flags decisions to make, and exit 2 means the check failed to run.
+
+Once the history and target are clear, merge the reviewed commit.
+
+```sh
+git merge --no-ff --no-commit "$target"
+# Resolve conflicts and stage the resolutions before verifying.
+printf '%s\n' "$target" > scripts/fork-upstream.txt
+git add scripts/fork-upstream.txt
+node scripts/fork-sync.mjs verify --target "$target"
+git diff --cached --check "$target"
+```
+
+Keep release notes, version pins, lockfiles and plugin manifests identical to upstream. Put fork instructions in this directory and new regression cases in separate test files where possible. Check each remaining local change against the upstream behavior and drop it when upstream covers the same case. The only accepted release-file edit is the local CI command in the root package. Inspect any change to that edit before updating its recorded patch ID in `scripts/fork-sync.mjs`.
+
+Commit the merge and run the gate. Its first check verifies that the pinned commit belongs to both the candidate and the locally fetched `upstream/main`. A later fetch can advance main without invalidating that pin. Keep the merge commit when merging the PR. After merging, run the same verification on the fork’s updated main branch.
+
 ## Run the gate
 
 Use a clean sibling worktree, macOS, Node 22 or 24, tmux and a running local Docker
@@ -30,15 +59,16 @@ context. Never stop a shared engine or remove unrelated containers/images.
 
 The gate requires a clean committed HEAD and performs these stages without skips:
 
-1. Worktree-local dependency installation and dependency-root validation.
+1. Fork ancestry and release-file drift check, then worktree-local dependency installation and dependency-root validation.
 2. Full workspace build and typecheck.
-3. Repository checks and daemon, CLI, TUI and UI package suites.
+3. Repository checks and daemon, CLI, TUI, UI, work-rules and Studio package suites.
 4. Dry-run package inventories for CLI, daemon and TUI, without lifecycle scripts.
 5. Clean installed-package Linux scenarios on the explicitly selected local
    Docker socket: healthy/lost-baton/healthy for fixture and library cases,
    plus addressed transcript and capture scenarios.
+6. Run both Studio browser test files with the installed testbed's Node 22 and a digest-pinned Playwright Chromium image. The macOS sandbox stops Chrome's child processes, so the Mac Studio run explicitly defers these tests to this required Linux stage. Docker pulls the public image if absent. The browser container has no network or host mounts, a read-only root filesystem and no Linux capabilities. It receives only the testbed Node binary and committed Studio files.
 
-The four package suites use the existing macOS network sandbox and process-observation probe,
+The six package suites use the existing macOS network sandbox and process-observation probe,
 with scratch HOME and temporary sockets and no inherited provider configuration.
 For this Apple Silicon macOS host, an unchanged relocated system `ps` was killed
 even outside the sandbox. The runner verifies the scratch copy against `/bin/ps`,

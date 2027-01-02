@@ -21,7 +21,6 @@ import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
@@ -39,8 +38,9 @@ import { addHostEntry as cliAddHostEntry } from "../../cli/src/host-registry.js"
 import { updateHostEntry as daemonUpdateHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 import { removeHostEntry as daemonRemoveHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
-import type { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { hostsRoutes } from "../src/routes/hosts.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const BEARER = "test-bearer-token-fixture";
 
@@ -393,6 +393,23 @@ describe("POST /api/hosts/add — the narrow named add seam", () => {
     }
   });
 
+  it("POST /api/hosts/remove takes the machine's feed subscription with its entry, and says so", async () => {
+    const store = new SettingsStore(join(home, "config.json"));
+    store.set("feed.subscriptions.vm-c.enabled", "true");
+    store.set("feed.subscriptions.vm-d.enabled", "true");
+    const withStore = buildApp({} as never, BEARER, undefined, store as never);   // remove reads no queue
+    await withStore.request("/api/hosts/add", { method: "POST", headers: auth, body: JSON.stringify({ id: "vm-c", transport: "ssh", target: "vm-c.local" }) });
+    const res = await withStore.request("/api/hosts/remove", { method: "POST", headers: auth, body: JSON.stringify({ id: "vm-c" }) });
+    expect(res.status).toBe(200);
+    expect((await res.json() as { feedSubscriptionRemoved: boolean | null }).feedSubscriptionRemoved).toBe(true);
+    // Gone without a trace (a later pairing under the same id starts clean), and another machine's subscription stays.
+    expect(store.listFeedHostSubscriptions()).toEqual([{ hostId: "vm-d", enabled: true }]);
+    // No settings here: said as unknown, never claimed.
+    await app.request("/api/hosts/add", { method: "POST", headers: auth, body: JSON.stringify({ id: "vm-e", transport: "ssh", target: "vm-e.local" }) });
+    const bare = await app.request("/api/hosts/remove", { method: "POST", headers: auth, body: JSON.stringify({ id: "vm-e" }) });
+    expect((await bare.json() as { feedSubscriptionRemoved: boolean | null }).feedSubscriptionRemoved).toBeNull();
+  });
+
   it("POST /api/hosts/remove refuses an unknown id", async () => {
     await app.request("/api/hosts/add", { method: "POST", headers: auth, body: JSON.stringify({ id: "vm-a", transport: "ssh", target: "vm-a.local" }) });
     const res = await app.request("/api/hosts/remove", { method: "POST", headers: auth, body: JSON.stringify({ id: "nope" }) });
@@ -486,9 +503,8 @@ describe("pair-request — the target-side issuance handshake (FR-6)", () => {
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
     // The full schema: the approval item carries its question (human_questions) and records the person's answer.
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     // The REAL gate composition (startup.ts shape): human seats pass
     // before parse — pairing's approval item rides it.
     repo = new QueueRepository(db, new EventBus(db), {

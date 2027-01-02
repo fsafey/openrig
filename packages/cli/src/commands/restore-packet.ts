@@ -10,6 +10,7 @@
 // M3: real read + validate implementations replacing the stubs.
 
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { DaemonClient } from "../client.js";
@@ -173,6 +174,7 @@ async function fetchSourceTranscriptViaDaemon(
 
 function buildWritePacketOptions(
   opts: WriteOptions,
+  targetRuntime: SourceRuntime,
   structured: StructuredTranscript,
   sourceRuntime: SourceRuntime,
   sourceCwdFallback: string,
@@ -192,7 +194,7 @@ function buildWritePacketOptions(
     sourceRuntime,
     // A restored seat goes back to its own rig unless told otherwise.
     targetRig: opts.targetRig ?? sourceRig,
-    targetRuntime: isValidRuntime(opts.targetRuntime) ? opts.targetRuntime : "claude-code",
+    targetRuntime,
     targetWorkspaceRoot: opts.targetWorkspaceRoot ?? structured.sessionMeta?.cwd ?? sourceCwdFallback,
     defaultTargetRepo: opts.defaultTargetRepo ?? null,
     // The seat's own notes in the topology tree: rigs/<rig>/seats/<seat>/LEARNED.md.
@@ -236,7 +238,7 @@ export function restorePacketCommand(depsOverride?: RestorePacketDeps): Command 
     .option("--target-rig <rig>", "Target rig name for the restored seat (default: the source session's rig)")
     .option(
       "--target-runtime <runtime>",
-      "Target runtime (claude-code | codex)",
+      "Target runtime (claude-code | codex); defaults to claude-code",
     )
     .option(
       "--target-workspace-root <path>",
@@ -300,6 +302,14 @@ export function restorePacketCommand(depsOverride?: RestorePacketDeps): Command 
         return;
       }
 
+      const targetRuntime = opts.targetRuntime ?? "claude-code";
+      if (!isValidRuntime(targetRuntime)) {
+        reportFailure(
+          `--target-runtime must be 'codex' or 'claude-code'; got '${targetRuntime}'.`,
+        );
+        return;
+      }
+
       try {
         let content: string;
         let sourceCwdFallback: string;
@@ -350,6 +360,7 @@ export function restorePacketCommand(depsOverride?: RestorePacketDeps): Command 
 
         const writeOpts = buildWritePacketOptions(
           opts,
+          targetRuntime,
           structured,
           runtime,
           sourceCwdFallback,
@@ -379,10 +390,7 @@ export function restorePacketCommand(depsOverride?: RestorePacketDeps): Command 
       const dir = resolvePath(packetDir);
       const summaryPath = joinPath(dir, "restore-summary.json");
       if (!existsSync(summaryPath)) {
-        console.error(
-          `rig restore-packet read: restore-summary.json not found at ${summaryPath}.`,
-        );
-        process.exitCode = 2;
+        printCommandError(`rig restore-packet read: restore-summary.json not found at ${summaryPath}.`, "restore_summary_not_found", opts.json, 2);
         return;
       }
       let summary: Record<string, unknown>;

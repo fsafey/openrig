@@ -2,7 +2,8 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { execArgvCommand, execTmuxCommand, setTmuxExecTimeoutMs, TMUX_EXEC_TIMEOUT_MS } from "../src/adapters/tmux-exec.js";
+import { execArgvCommand, execCommand, execShellCommand, execTmuxCommand, setTmuxExecTimeoutMs, TMUX_EXEC_TIMEOUT_MS } from "../src/adapters/tmux-exec.js";
+import { ComposeServicesAdapter } from "../src/adapters/compose-services-adapter.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 
@@ -11,11 +12,65 @@ import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 const DEADLINE_MS = 1_500;
 describe.skipIf(process.platform === "win32")("tmux execution deadline", () => {
 afterEach(() => setTmuxExecTimeoutMs());
+it("allows a non-tmux scope stop its own deadline without extending ordinary clients", async () => {
+  setTmuxExecTimeoutMs(20);
+  const command = `exec ${shellQuote(process.execPath)} -e 'setTimeout(() => process.stdout.write("finished"), 100)'`;
+  await expect(execTmuxCommand(command, { timeoutMs: 5_000 })).resolves.toBe("finished");
+  await expect(execTmuxCommand(command)).rejects.toThrow();
+});
 it("keeps kill on the shell builtin when PATH has no kill executable", async () => {
   const home = mkdtempSync(join(tmpdir(), "openrig-tmux-kill-builtin-"));
   vi.stubEnv("PATH", home);
   try { await expect(execTmuxCommand(`kill -0 ${process.pid}`)).resolves.toBe(""); }
   finally { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
+});
+
+it("ends one call at its own shorter timeoutMs and settles only after the program has ended", async () => {
+  const home = mkdtempSync(join(tmpdir(), "openrig-exec-call-timeout-"));
+  const pidFile = join(home, "pid"), program = join(home, "slow-reader");
+  writeFileSync(program, `#!/bin/sh\necho "$$" > ${shellQuote(pidFile)}\nexec sleep 60\n`, { mode: 0o755 });
+  try {
+    expect(TMUX_EXEC_TIMEOUT_MS).toBe(30_000);
+    const started = performance.now();
+    await expect(execArgvCommand([program, "list-clients"], { timeoutMs: DEADLINE_MS })).rejects.toThrow();
+    expect(performance.now() - started).toBeLessThan(TMUX_EXEC_TIMEOUT_MS / 2);
+    // The call settled after the program ended, not beside a program still running.
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+it("bounds tmux commands on execCommand with the shared deadline instead of the child_process default", async () => {
+  const home = mkdtempSync(join(tmpdir(), "openrig-exec-command-bound-"));
+  writeFileSync(join(home, "tmux"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+  vi.stubEnv("PATH", `${home}:/usr/bin:/bin`);
+  try {
+    setTmuxExecTimeoutMs(DEADLINE_MS);
+    const started = performance.now();
+    await expect(execCommand("tmux capture-pane -p")).rejects.toThrow();
+    expect(performance.now() - started).toBeLessThan(TMUX_EXEC_TIMEOUT_MS / 2);
+  } finally { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
+});
+
+it("does not apply the tmux deadline to non-tmux commands on execCommand", async () => {
+  const home = mkdtempSync(join(tmpdir(), "openrig-exec-command-unbounded-"));
+  const program = join(home, "slow-program");
+  writeFileSync(program, "#!/bin/sh\nsleep 3\necho done\n", { mode: 0o755 });
+  try {
+    setTmuxExecTimeoutMs(DEADLINE_MS);
+    await expect(execCommand(shellQuote(program))).resolves.toBe("done\n");
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+it("runs a tmux-prefixed checkpoint command on the Compose shell executor without the tmux deadline", async () => {
+  const home = mkdtempSync(join(tmpdir(), "openrig-checkpoint-unbounded-"));
+  writeFileSync(join(home, "tmux"), "#!/bin/sh\nsleep 3\necho checkpointed\n", { mode: 0o755 });
+  vi.stubEnv("PATH", `${home}:/usr/bin:/bin`);
+  try {
+    setTmuxExecTimeoutMs(DEADLINE_MS);
+    const adapter = new ComposeServicesAdapter(execShellCommand);
+    await expect(adapter.runCheckpointExport("tmux checkpoint --export /fixture/out")).resolves.toEqual({ ok: true });
+  } finally { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
 });
 
 it.each(["argv", "shell"] as const)("kills a stalled %s client and releases the next operation for that seat", async mode => {

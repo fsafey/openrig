@@ -1,8 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { shellQuote } from "../src/adapters/shell-quote.js";
+import { renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
+import { setDaemonTmuxAttachCommand, setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
+import { windowsPowerShell } from "../assets/plugins/openrig/hooks/scripts/windows-runtime.cjs";
 // The seat activity grant's store and the only activity values a guest receives.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -14,6 +17,12 @@ import { createFullTestDb } from "./helpers/test-app.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
+
+// authenticate() now returns a discriminated result; tests that only care about an accepted
+// grant unwrap it here instead of repeating the narrowing at every call site.
+function authGrant(result: ReturnType<ActivityGrantStore["authenticate"]>) {
+  return result && "grant" in result ? result.grant : null;
+}
 
 function fixture() {
   const db = createFullTestDb();
@@ -49,7 +58,7 @@ describe("issuing a seat activity grant", () => {
     expect(rows).toHaveLength(1);
     expect(JSON.stringify(rows)).not.toContain(issued.token);
     expect(f.grants.get(issued.grantId)).not.toHaveProperty("token");
-    expect(f.grants.authenticate(issued.token)?.grantId).toBe(issued.grantId);
+    expect(authGrant(f.grants.authenticate(issued.token))?.grantId).toBe(issued.grantId);
   });
 
   it("keeps one active grant per seat: issuing again revokes the earlier one", () => {
@@ -69,7 +78,7 @@ describe("issuing a seat activity grant", () => {
     expect(f.grants.get(issued.grantId)).toMatchObject({ revokeReason: "stopped" });
     expect(f.grants.activeForNode(f.node.id)).toBeNull();
     // A revoked grant still authenticates, so the ingress can say it was revoked.
-    expect(f.grants.authenticate(issued.token)?.revokedAt).not.toBeNull();
+    expect(authGrant(f.grants.authenticate(issued.token))?.revokedAt).not.toBeNull();
   });
 
   it("refuses an unknown seat and blank input, and knows no other token", () => {
@@ -209,6 +218,23 @@ describe("actual run grants", () => {
     expect(f.grants.standing(replacement.grantId)).toBe("pending");
   });
 
+  it("moves only a pending grant still bound to the renamed pane, keeping its process", () => {
+    const f = run();
+    const staged = f.issue("staged");
+    f.grants.movePendingPane(staged.grantId, "%9", "psmux:seat:%1");
+    expect(f.grants.get(staged.grantId)!.binding).toEqual(f.anchor);
+    f.grants.movePendingPane(staged.grantId, "%1", "psmux:seat:%1");
+    expect(f.grants.get(staged.grantId)!.binding).toEqual({ ...f.anchor, pane: "psmux:seat:%1" });
+    const active = f.issue("active");
+    expect(f.grants.activate(active.grantId)).toBe(true);
+    f.grants.movePendingPane(active.grantId, "%1", "psmux:seat:%1");
+    expect(f.grants.get(active.grantId)!.binding).toEqual(f.anchor);
+    const revoked = f.issue("revoked");
+    f.grants.revoke({ grantId: revoked.grantId }, "cutover_failed");
+    f.grants.movePendingPane(revoked.grantId, "%1", "psmux:seat:%1");
+    expect(f.grants.get(revoked.grantId)!.binding).toEqual(f.anchor);
+  });
+
   it("does not let an older pending dispatch replace a newer active run", () => {
     const f = run();
     const older = f.issue("older"), newer = f.issue("newer");
@@ -235,6 +261,23 @@ describe("actual run grants", () => {
     expect(f.grants.standing(staged.grantId)).toBe("current");
     expect(f.grants.get(staged.grantId)?.sessionId).toBe(successor.id);
     expect(f.grants.standing(first.grantId)).toBe("revoked");
+  });
+
+  it("does not activate a staged context-report grant on a runtime-switch handover without a delivery judgment", () => {
+    const f = run();
+    const first = f.issue("first");
+    f.grants.activate(first.grantId);
+    const generation = f.sessions.reserveOccupantGeneration()!;
+    const staged = f.grants.issue({ nodeId: f.node.id, generation, issuedBy: "launch", scope: "context_report", run: {
+      runId: "staged", binding: { ...f.anchor, pane: "%2", panePid: 202 } } });
+    new SeatIdentityStore(f.db).upsert({ nodeId: f.node.id, verdict: "unconfirmed", evidenceSource: "pane_process",
+      reason: null, sessionName: "dev-guest@guest-rig", observedAt: "2999-01-01T00:00:00.000Z",
+      evidence: { registeredPane: "%1", observedPid: 101, observedPanePid: 101, observedCommand: "node", matchedLayer: null } });
+    f.db.prepare("UPDATE bindings SET tmux_pane = '%2' WHERE node_id = ?").run(f.node.id);
+    f.sessions.registerClaimedSession(f.node.id, "dev-guest@guest-rig", "handover", generation);
+    // A pending context-report grant must not be activated by binding match alone: only a judged
+    // delivery (bindLateIdentity, after its acknowledgement check) may activate it.
+    expect(f.grants.standing(staged.grantId)).toBe("pending");
   });
 
   it("preserves explicit same-pane adoption only with retained concrete process evidence", () => {
@@ -353,6 +396,37 @@ describe("actual run grants", () => {
     expect(result.stderr).toContain("using existing install-token reporting");
     await launch.finish(false);
   });
+
+  it.runIf(process.platform === "win32").each(["none", "read", "partial read", "remove"] as const)(
+    "native psmux: the structured launch consumes the private credential, or starts unbound when %s fails", async failure => {
+      const f = run(), dir = mkdtempSync(join(tmpdir(), "grant-native-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      // Stands in for psmux's tmux.exe: the daemon's attach command is its structured argv prefix.
+      const psmux = join(dir, "psmux fixture.cjs"), calls = join(dir, "calls.jsonl");
+      writeFileSync(psmux, `const a=process.argv.slice(2),e=process.env;require('fs').appendFileSync(${JSON.stringify(calls)},JSON.stringify(a)+'\\n');`
+        + `if(a[0]==='show-environment'){if(e.TEST_FAIL==='read')process.exit(1);process.stdout.write(e.TEST_KEY+'='+e.TEST_PRIVATE+'\\n');if(e.TEST_FAIL==='partial read')process.exit(1)}`
+        + `else if(a[0]==='set-environment'){if(e.TEST_FAIL==='remove')process.exit(1)}else process.exit(1)`);
+      setDaemonTmuxAttachCommand([process.execPath, psmux]);
+      cleanups.push(() => setDaemonTmuxServer([]));
+      let token = "", key = "";
+      const begin = runnerGrantIssuer(f.db, { getPanePid: async () => 101, isNativeWindows: true,
+        setSessionEnv: async (_session, name, value) => { key = name; token = value; }, unsetSessionEnv: async () => {} });
+      const launch = await begin({ nodeId: f.node.id, tmuxSession: "dev-guest@guest-rig", tmuxPane: "%1" } as never, "omp", "native-run", 0);
+      const program = "process.stdout.write([process.env.OPENRIG_ACTIVITY_HOOK_TOKEN,process.env.OPENRIG_RUN_ID??'unset',process.env.OPENRIG_OCCUPANT_GENERATION].join('|'))";
+      const wrapped = launch.wrap(renderWindowsLaunchArgv([process.execPath, "-e", program]));
+      expect(wrapped).not.toContain(token);
+      const result = spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(wrapped, "utf16le").toString("base64")], {
+        encoding: "utf8", windowsHide: true, timeout: 30_000, env: { ...process.env, OPENRIG_ACTIVITY_HOOK_TOKEN: "legacy-install", OPENRIG_RUN_ID: "stale-run",
+          OPENRIG_OCCUPANT_GENERATION: "legacy-generation", TEST_FAIL: failure, TEST_KEY: key, TEST_PRIVATE: token } });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe(failure === "none" ? `${token}|native-run|${launch.generation}` : "legacy-install|unset|legacy-generation");
+      expect(result.stderr).not.toContain(token);
+      if (failure !== "none") expect(result.stderr).toContain("using existing install-token reporting");
+      const consumed = readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
+      expect(consumed[0]).toEqual(["show-environment", "-t", "=dev-guest@guest-rig:", key]);
+      if (failure !== "read") expect(consumed[1]).toEqual(["set-environment", "-t", "=dev-guest@guest-rig:", "-r", key]);
+      await launch.finish(failure === "none");
+    });
 
   it.each([false, true])("preserves an adopted grant when declaration is unavailable, without hiding positive replacement=%s", replaced => {
     const f = run(), grant = f.issue("adopted"); f.grants.activate(grant.grantId);
